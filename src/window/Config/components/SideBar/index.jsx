@@ -4,7 +4,7 @@ import { PiTranslateFill } from 'react-icons/pi';
 import { AiFillAppstore } from 'react-icons/ai';
 import { useTranslation } from 'react-i18next';
 import { PiTextboxFill } from 'react-icons/pi';
-import { MdKeyboardAlt, MdExtension, MdSwapHoriz } from 'react-icons/md';
+import { MdKeyboardAlt, MdExtension, MdDocumentScanner } from 'react-icons/md';
 import { AiFillCloud } from 'react-icons/ai';
 import { FaHistory } from 'react-icons/fa';
 import { Button } from '@nextui-org/react';
@@ -65,7 +65,7 @@ export default function SideBar() {
                 onPress={() => {
                     navigate('/overlay');
                 }}
-                startContent={<MdSwapHoriz className='text-[24px]' />}
+                startContent={<MdDocumentScanner className='text-[24px]' />}
             >
                 <div className='w-full'>{t('config.overlay.label')}</div>
             </Button>

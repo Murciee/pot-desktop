@@ -1,9 +1,7 @@
 import { Code, Card, CardBody, Button, Progress, Skeleton } from '@nextui-org/react';
-import { checkUpdate, installUpdate } from '@tauri-apps/api/updater';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import { appWindow } from '@tauri-apps/api/window';
-import { relaunch } from '@tauri-apps/api/process';
 import toast, { Toaster } from 'react-hot-toast';
 import { useTranslation } from 'react-i18next';
 import { listen, emit } from '@tauri-apps/api/event';
@@ -20,16 +18,18 @@ export default function Updater() {
     const [downloaded, setDownloaded] = useState(0);
     const [total, setTotal] = useState(0);
     const [body, setBody] = useState('');
+    const [isLatest, setIsLatest] = useState(false);
     const [checking, setChecking] = useState(true);
     const [hasUpdate, setHasUpdate] = useState(false);
+    const [installing, setInstalling] = useState(false);
     const [currentVersion, setCurrentVersion] = useState(() => normalizeVersionLabel(appVersion));
     const [newVersion, setNewVersion] = useState('');
+    const installingRef = useRef(false);
     const { t } = useTranslation();
     const toastStyle = useToastStyle();
 
     useEffect(() => {
         let disposed = false;
-        let activeEventId = null;
 
         if (appWindow.label === 'updater') {
             appWindow.show();
@@ -45,20 +45,22 @@ export default function Updater() {
                 .catch(() => {});
         }
 
-        checkUpdate().then(
+        invoke('check_app_update').then(
             (update) => {
                 if (disposed) {
                     return;
                 }
-                if (update.shouldUpdate) {
-                    const targetVer = normalizeVersionLabel(update.manifest?.version);
+                if (update?.shouldUpdate) {
+                    const targetVer = normalizeVersionLabel(update.version);
                     setNewVersion(targetVer);
                     setHasUpdate(true);
-                    setBody(stripLeadingVersionHeading(update.manifest?.body ?? '', targetVer));
+                    setIsLatest(false);
+                    setBody(stripLeadingVersionHeading(update.body ?? '', targetVer));
                 } else {
                     setHasUpdate(false);
                     setNewVersion('');
-                    setBody(t('updater.latest'));
+                    setIsLatest(true);
+                    setBody('');
                 }
                 setChecking(false);
             },
@@ -67,6 +69,7 @@ export default function Updater() {
                     return;
                 }
                 setHasUpdate(false);
+                setIsLatest(false);
                 setBody(e.toString());
                 setChecking(false);
                 toast.error(e.toString(), { style: toastStyle });
@@ -74,12 +77,11 @@ export default function Updater() {
         );
 
         const unlistenPromise = listen('tauri://update-download-progress', (e) => {
-            if (activeEventId === null) {
-                activeEventId = e.id;
-            }
-            if (e.id === activeEventId) {
+            if (typeof e.payload?.contentLength === 'number') {
                 setTotal(e.payload.contentLength);
-                setDownloaded((a) => a + e.payload.chunkLength);
+            }
+            if (typeof e.payload?.chunkLength === 'number') {
+                setDownloaded((prev) => prev + e.payload.chunkLength);
             }
         });
 
@@ -190,9 +192,9 @@ export default function Updater() {
                                     },
                                 }}
                             >
-                                {body}
+                                {isLatest ? t('updater.latest') : body}
                             </ReactMarkdown>
-                            {!hasUpdate && currentVersion && body === t('updater.latest') && (
+                            {!hasUpdate && currentVersion && isLatest && (
                                 <p className='mt-2 text-sm text-default-500 select-text font-mono'>
                                     v{currentVersion}
                                 </p>
@@ -205,7 +207,7 @@ export default function Updater() {
                 <Progress
                     aria-label='Downloading...'
                     label={t('updater.progress')}
-                    value={total > 0 ? (downloaded / total) * 100 : 0}
+                    value={total > 0 ? Math.min(100, (downloaded / total) * 100) : 0}
                     classNames={{
                         base: 'w-full px-[80px]',
                         track: 'drop-shadow-md border border-default',
@@ -221,10 +223,17 @@ export default function Updater() {
             <div className='grid gap-4 grid-cols-2 h-[50px] my-[10px] mx-[80px]'>
                 <Button
                     variant='flat'
-                    isLoading={downloaded !== 0}
-                    isDisabled={checking || !hasUpdate || downloaded !== 0}
+                    isLoading={installing || downloaded !== 0}
+                    isDisabled={checking || !hasUpdate || installing || downloaded !== 0}
                     color='primary'
                     onPress={async () => {
+                        if (installingRef.current) {
+                            return;
+                        }
+                        installingRef.current = true;
+                        setInstalling(true);
+                        setDownloaded(0);
+                        setTotal(0);
                         try {
                             await emit('config://flush-request');
                         } catch {
@@ -241,19 +250,23 @@ export default function Updater() {
                         } catch {
                             // Continue update even if save fails.
                         }
-                        installUpdate().then(
-                            () => {
+                        try {
+                            const installed = await invoke('install_app_update');
+                            if (installed) {
                                 toast.success(t('updater.installed'), { style: toastStyle, duration: 10000 });
-                                relaunch();
-                            },
-                            (e) => {
-                                toast.error(e.toString(), { style: toastStyle });
+                                await invoke('restart_app');
                             }
-                        );
+                        } catch (e) {
+                            installingRef.current = false;
+                            setInstalling(false);
+                            setDownloaded(0);
+                            setTotal(0);
+                            toast.error(e.toString(), { style: toastStyle });
+                        }
                     }}
                 >
-                    {downloaded !== 0
-                        ? total > 0 && downloaded > total
+                    {installing || downloaded !== 0
+                        ? total > 0 && downloaded >= total
                             ? t('updater.installing')
                             : t('updater.downloading')
                         : t('updater.update')}

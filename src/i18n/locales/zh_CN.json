@@ -170,6 +170,10 @@
                 "close_on_blur": "失去焦点时关闭窗口",
                 "hide_window": "隐藏识别窗口"
             },
+            "overlay": {
+                "label": "覆盖翻译",
+                "title": "覆盖翻译"
+            },
             "hotkey": {
                 "label": "热键设置",
                 "title": "热键设置",

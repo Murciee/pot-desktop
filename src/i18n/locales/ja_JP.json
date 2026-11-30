@@ -61,6 +61,10 @@
                 "label": "テキスト認識",
                 "delete_newline": "改行の自動削除"
             },
+            "overlay": {
+                "label": "オーバーレイ翻訳",
+                "title": "オーバーレイ翻訳設定"
+            },
             "service": {
                 "title": "サービス設定",
                 "label": "サービス"

@@ -170,6 +170,10 @@
                 "close_on_blur": "Close window when focus lost",
                 "hide_window": "Hide Recognition Window"
             },
+            "overlay": {
+                "label": "Overlay",
+                "title": "Overlay Translation"
+            },
             "hotkey": {
                 "label": "Hotkey",
                 "title": "Hotkey Settings",

@@ -2,6 +2,7 @@ import { Navigate } from 'react-router-dom';
 
 import Translate from '../pages/Translate';
 import Recognize from '../pages/Recognize';
+import Overlay from '../pages/Overlay';
 import General from '../pages/General';
 import Service from '../pages/Service';
 import History from '../pages/History';
@@ -21,6 +22,10 @@ const routes = [
     {
         path: '/recognize',
         element: <Recognize />,
+    },
+    {
+        path: '/overlay',
+        element: <Overlay />,
     },
     {
         path: '/hotkey',

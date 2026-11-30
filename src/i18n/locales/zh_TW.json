@@ -144,6 +144,10 @@
                 "close_on_blur": "失去焦點時關閉視窗",
                 "hide_window": "隱藏辨識視窗"
             },
+            "overlay": {
+                "label": "覆蓋翻譯",
+                "title": "覆蓋翻譯設定"
+            },
             "hotkey": {
                 "label": "快速鍵設定",
                 "title": "快速鍵設定",

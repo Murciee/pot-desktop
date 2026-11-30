@@ -1,27 +1,43 @@
 use crate::config::{get, set};
+use crate::notify::notify_server_start_failed;
 use crate::window::*;
 use log::{info, warn};
 use std::thread;
-use tauri::api::notification;
+use std::time::Duration;
 use tiny_http::{Request, Response, Server};
 
 pub fn start_server() {
-    let port = match get("server_port") {
-        Some(v) => v.as_i64().unwrap(),
+    let port = match get("server_port").and_then(|v| v.as_i64()) {
+        Some(v) => v,
         None => {
             set("server_port", 60828);
             60828
         }
     };
     thread::spawn(move || {
-        let server = match Server::http(format!("127.0.0.1:{port}")) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = notification::Notification::new("com.pot-spp.com")
-                    .title("Server start failed")
-                    .body("Please Change Server Port and restart the application")
-                    .show();
-                warn!("Server start failed: {}", e);
+        let mut server_opt = None;
+        let mut last_err = String::new();
+        for attempt in 0..6 {
+            match Server::http(format!("127.0.0.1:{port}")) {
+                Ok(v) => {
+                    server_opt = Some(v);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < 5 {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        let server = match server_opt {
+            Some(v) => v,
+            None => {
+                if let Some(app) = crate::APP.get() {
+                    notify_server_start_failed(app, port);
+                }
+                warn!("Server start failed on port {}: {}", port, last_err);
                 return;
             }
         };

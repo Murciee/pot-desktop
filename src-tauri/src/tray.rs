@@ -20,9 +20,7 @@ pub fn update_tray(app_handle: tauri::AppHandle, mut language: String, mut copy_
     let tray_handle = app_handle.tray_handle();
 
     if language.is_empty() {
-        language = get("app_language")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "en".to_string());
+        language = crate::notify::current_language();
     }
     if copy_mode.is_empty() {
         copy_mode = get("translate_auto_copy")
@@ -179,13 +177,12 @@ fn on_view_log_click(app: &AppHandle) {
     tauri::api::shell::open(&app.shell_scope(), log_path.to_str().unwrap(), None).unwrap();
 }
 fn on_restart_click(app: &AppHandle) {
-    let _ = crate::config::save_now();
-    info!("============== Restart App ==============");
-    app.restart();
+    crate::single_instance::restart_app(app);
 }
 fn on_quit_click(app: &AppHandle) {
     let _ = crate::config::save_now();
-    app.global_shortcut_manager().unregister_all().unwrap();
+    let _ = app.global_shortcut_manager().unregister_all();
+    crate::single_instance::release();
     info!("============== Quit App ==============");
     app.exit(0);
 }

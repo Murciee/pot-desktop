@@ -1,7 +1,7 @@
 {
     "name": "pot",
     "private": true,
-    "version": "3.0.32",
+    "version": "3.1.0",
     "type": "module",
     "scripts": {
         "dev": "vite",
@@ -12,8 +12,7 @@
         "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
         "check": "node --test \"tests/*.test.mjs\" && cargo test --manifest-path src-tauri/Cargo.toml && vite build",
         "test:local": "powershell -NoProfile -ExecutionPolicy Bypass -File .scripts/test-local.ps1",
-        "updater": "node updater/updater.mjs",
-        "updater:fixRuntime": "node updater/updater-for-fix-runtime.mjs"
+        "updater": "node updater/updater.mjs"
     },
     "dependencies": {
         "@nextui-org/react": "^2.4.8",

@@ -8,8 +8,10 @@ mod config;
 mod error;
 mod hotkey;
 mod lang_detect;
+mod notify;
 mod screenshot;
 mod server;
+mod single_instance;
 mod system_ocr;
 mod tray;
 mod updater;
@@ -22,16 +24,16 @@ use config::*;
 use hotkey::*;
 use lang_detect::*;
 use log::info;
+use notify::*;
 use once_cell::sync::OnceCell;
 use screenshot::screenshot;
 use server::*;
 use std::sync::Mutex;
 use system_ocr::*;
-use tauri::api::notification::Notification;
 use tauri::Manager;
 use tauri_plugin_log::LogTarget;
 use tray::*;
-use updater::check_update;
+use updater::{check_app_update, check_update, install_app_update, restart_app};
 use window::config_window;
 use window::open_config_window;
 use window::restart_overlay_translate;
@@ -51,18 +53,15 @@ pub static APP: OnceCell<tauri::AppHandle> = OnceCell::new();
 pub struct StringWrapper(pub Mutex<String>);
 
 fn main() {
+    // Enforce atomic single-instance lock on Windows release builds BEFORE
+    // Tauri initializes, closing the FindWindowW race in tauri-plugin-single-instance.
+    single_instance::acquire_or_exit();
+
     let builder = tauri::Builder::default();
-    #[cfg(not(all(target_os = "windows", debug_assertions)))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, cwd| {
-            Notification::new(&app.config().tauri.bundle.identifier)
-                .title("The program is already running. Please do not start it again!")
-                .body(cwd)
-                .icon("pot")
-                .show()
-                .unwrap();
-        }));
-    #[cfg(all(target_os = "windows", debug_assertions))]
-    let builder = builder;
+    #[cfg(not(target_os = "windows"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        notify_already_running(app);
+    }));
 
     builder
         .plugin(
@@ -92,6 +91,8 @@ fn main() {
             // Init Config
             info!("Init Config Store");
             init_config(app);
+            // Listen for duplicate launch notifications once config/language is ready
+            single_instance::start_listener(app.handle());
             // Check First Run
             if is_first_run() {
                 // Open Config Window
@@ -104,14 +105,8 @@ fn main() {
             // Start http server
             start_server();
             // Register Global Shortcut
-            match register_shortcut("all") {
-                Ok(()) => {}
-                Err(e) => Notification::new(app.config().tauri.bundle.identifier.clone())
-                    .title("Failed to register global shortcut")
-                    .body(&e)
-                    .icon("pot")
-                    .show()
-                    .unwrap(),
+            if let Err(failures) = register_all_shortcuts() {
+                notify_shortcut_failed(&app.handle(), &failures);
             }
             if get("proxy_enable")
                 .and_then(|v| v.as_bool())
@@ -169,6 +164,9 @@ fn main() {
             register_shortcut_by_frontend,
             update_tray,
             updater_window,
+            check_app_update,
+            install_app_update,
+            restart_app,
             screenshot,
             lang_detect,
             webdav,
@@ -181,9 +179,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         // 窗口关闭不退出
-        .run(|_app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        .run(|_app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 api.prevent_exit();
             }
+            tauri::RunEvent::Exit => {
+                single_instance::release();
+            }
+            _ => {}
         });
 }

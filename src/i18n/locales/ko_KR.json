@@ -189,6 +189,10 @@
                 "close_on_blur": "다른 곳을 클릭하여 창 숨기기",
                 "hide_window": "인식 창 숨기기"
             },
+            "overlay": {
+                "label": "오버레이 번역",
+                "title": "오버레이 번역 설정"
+            },
             "hotkey": {
                 "label": "단축키",
                 "title": "단축키 설정",

@@ -1,4 +1,4 @@
-import { appWindow } from '@tauri-apps/api/window';
+import { appWindow, currentMonitor, LogicalSize } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { BaseDirectory, readTextFile } from '@tauri-apps/api/fs';
 import { invoke } from '@tauri-apps/api';
@@ -9,11 +9,16 @@ import { MdPushPin } from 'react-icons/md';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { setConfigValue, store } from '../../utils/store';
-import { filterEnabledChannels, resolveChannelDisplayName } from '../../utils/overlay_channel';
+import {
+    computePickerWindowLayout,
+    filterEnabledChannels,
+    resolveChannelDisplayName,
+} from '../../utils/overlay_channel';
 import { computeOverlayContentRect, computeOverlayViewportFromState } from '../../utils/overlay_layout';
 import { getServiceName, whetherPluginService } from '../../utils/service_instance';
 import { useConfig } from '../../hooks';
 import { OverlayBlock } from './OverlayBlock';
+import { OverlayServicePicker } from './OverlayServicePicker';
 import { OverlayStatusBar } from './OverlayStatusBar';
 import { OverlayToolbar } from './OverlayToolbar';
 import { useOverlaySession } from './useOverlaySession';
@@ -30,6 +35,7 @@ export default function Overlay() {
     const [overlayConcurrency] = useConfig('overlay_max_concurrency', 3);
     const [overlayTheme] = useConfig('overlay_theme', 'auto');
     const [translateServiceList] = useConfig('translate_service_list', []);
+    const [recognizeServiceList] = useConfig('recognize_service_list', ['system', 'tesseract']);
     const [appFontSize] = useConfig('app_font_size', 16);
     const [appFont] = useConfig('app_font', 'default');
     const [appFallbackFont] = useConfig('app_fallback_font', 'default');
@@ -37,18 +43,30 @@ export default function Overlay() {
     const [locked, setLocked] = useState(true);
     const [pinned, setPinned] = useState(false);
     const [toolbarExpanded, setToolbarExpanded] = useState(false);
+    const [activePicker, setActivePicker] = useState(null);
+    const [pickerWindowExpanded, setPickerWindowExpanded] = useState(false);
+    const [pickerLayout, setPickerLayout] = useState({
+        openBelowBottomToolbar: false,
+        maxMenuHeight: 200,
+    });
     const [enabledChannels, setEnabledChannels] = useState(null);
     const [channelNames, setChannelNames] = useState({});
+    const [ocrServices, setOcrServices] = useState(null);
+    const [ocrServiceNames, setOcrServiceNames] = useState({});
     const [fontScale, setFontScale] = useState(1);
     const [displayMode, setDisplayMode] = useState('translation');
     const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
 
     const mountedRef = useRef(true);
+    const activePickerRef = useRef(null);
+    const closePickerRef = useRef(null);
+    const pickerSavedSizeRef = useRef(null);
     const pluginDisplayCacheRef = useRef(new Map());
     const fontScaleRef = useRef(fontScale);
     const localFontEditedRef = useRef(false);
     const fontSaveTimerRef = useRef(null);
     fontScaleRef.current = fontScale;
+    activePickerRef.current = activePicker;
 
     useEffect(() => {
         mountedRef.current = true;
@@ -58,16 +76,36 @@ export default function Overlay() {
     }, []);
 
     const loadChannelSnapshot = useCallback(async () => {
-        let rawList = translateServiceList;
+        const readPluginDisplay = async (serviceType, pluginName) => {
+            const cacheKey = `${serviceType}:${pluginName}`;
+            if (pluginDisplayCacheRef.current.has(cacheKey)) {
+                return pluginDisplayCacheRef.current.get(cacheKey);
+            }
+            let display = '';
+            try {
+                const info = JSON.parse(
+                    await readTextFile(`plugins/${serviceType}/${pluginName}/info.json`, {
+                        dir: BaseDirectory.AppConfig,
+                    })
+                );
+                display = typeof info?.display === 'string' ? info.display : '';
+            } catch {
+                display = '';
+            }
+            pluginDisplayCacheRef.current.set(cacheKey, display);
+            return display;
+        };
+
+        let rawTranslateList = translateServiceList;
         try {
             const storedList = await store.get('translate_service_list');
             if (Array.isArray(storedList)) {
-                rawList = storedList;
+                rawTranslateList = storedList;
             }
         } catch (e) {
             logError(`[overlay] read translate service list failed: ${e?.toString?.() ?? String(e)}`);
         }
-        const list = Array.isArray(rawList) ? rawList.filter(Boolean) : [];
+        const list = Array.isArray(rawTranslateList) ? rawTranslateList.filter(Boolean) : [];
         const configByKey = {};
         const names = {};
         for (const instanceKey of list) {
@@ -78,35 +116,62 @@ export default function Overlay() {
                 logError(`[overlay] read service config failed: ${e?.toString?.() ?? String(e)}`);
             }
             configByKey[instanceKey] = config;
-            let pluginDisplay = '';
             const customName = typeof config?.instanceName === 'string' ? config.instanceName.trim() : '';
-            if (!customName && whetherPluginService(instanceKey)) {
-                const pluginName = getServiceName(instanceKey);
-                if (pluginDisplayCacheRef.current.has(pluginName)) {
-                    pluginDisplay = pluginDisplayCacheRef.current.get(pluginName);
-                } else {
-                    try {
-                        const info = JSON.parse(
-                            await readTextFile(`plugins/translate/${pluginName}/info.json`, {
-                                dir: BaseDirectory.AppConfig,
-                            })
-                        );
-                        pluginDisplay = typeof info?.display === 'string' ? info.display : '';
-                    } catch {
-                        pluginDisplay = '';
-                    }
-                    pluginDisplayCacheRef.current.set(pluginName, pluginDisplay);
-                }
-            }
-            names[instanceKey] = resolveChannelDisplayName(instanceKey, config, { t, pluginDisplay });
+            const pluginDisplay =
+                !customName && whetherPluginService(instanceKey)
+                    ? await readPluginDisplay('translate', getServiceName(instanceKey))
+                    : '';
+            names[instanceKey] = resolveChannelDisplayName(instanceKey, config, {
+                t,
+                pluginDisplay,
+                serviceType: 'translate',
+            });
         }
         const channels = filterEnabledChannels(list, configByKey);
+
+        let rawRecognizeList = recognizeServiceList;
+        try {
+            const storedRecognizeList = await store.get('recognize_service_list');
+            if (Array.isArray(storedRecognizeList)) {
+                rawRecognizeList = storedRecognizeList;
+            }
+        } catch (e) {
+            logError(`[overlay] read recognize service list failed: ${e?.toString?.() ?? String(e)}`);
+        }
+        const ocrList = Array.isArray(rawRecognizeList) && rawRecognizeList.length > 0
+            ? rawRecognizeList.filter(Boolean)
+            : ['system'];
+        const ocrConfigByKey = {};
+        const ocrNames = {};
+        for (const instanceKey of ocrList) {
+            let config = {};
+            try {
+                config = (await store.get(instanceKey)) ?? {};
+            } catch (e) {
+                logError(`[overlay] read OCR config failed: ${e?.toString?.() ?? String(e)}`);
+            }
+            ocrConfigByKey[instanceKey] = config;
+            const customName = typeof config?.instanceName === 'string' ? config.instanceName.trim() : '';
+            const pluginDisplay =
+                !customName && whetherPluginService(instanceKey)
+                    ? await readPluginDisplay('recognize', getServiceName(instanceKey))
+                    : '';
+            ocrNames[instanceKey] = resolveChannelDisplayName(instanceKey, config, {
+                t,
+                pluginDisplay,
+                serviceType: 'recognize',
+            });
+        }
+        const enabledOcrServices = filterEnabledChannels(ocrList, ocrConfigByKey);
+
         if (mountedRef.current) {
             setEnabledChannels(channels);
             setChannelNames(names);
+            setOcrServices(enabledOcrServices);
+            setOcrServiceNames(ocrNames);
         }
-        return { channels, names };
-    }, [t, translateServiceList]);
+        return { channels, names, ocrServices: enabledOcrServices, ocrNames };
+    }, [recognizeServiceList, t, translateServiceList]);
 
     useEffect(() => {
         void loadChannelSnapshot();
@@ -121,8 +186,11 @@ export default function Overlay() {
     const session = useOverlaySession({
         t,
         translateServiceList,
+        recognizeServiceList,
         enabledChannels,
         channelNames,
+        ocrServices,
+        ocrServiceNames,
         loadChannelSnapshot,
         overlayConcurrency,
         setLocked,
@@ -144,6 +212,7 @@ export default function Overlay() {
         retryBlock,
         retryAfterConfig,
         switchChannel,
+        switchOcrService,
         copyText,
         copyError,
     } = session;
@@ -233,8 +302,18 @@ export default function Overlay() {
     }, [locked, state?.width, state?.height, state?.toolbarPlacement, phase, blocks.length, status?.kind]);
 
     useEffect(() => {
+        const onKeyDownCapture = (event) => {
+            if (event.key === 'Escape' && activePickerRef.current) {
+                event.preventDefault();
+                event.stopPropagation();
+                void closePickerRef.current?.();
+            }
+        };
         const onKeyDown = (event) => {
             if (event.key === 'Escape') {
+                if (activePickerRef.current) {
+                    return;
+                }
                 event.preventDefault();
                 flushFontScaleSave();
                 appWindow.close();
@@ -248,8 +327,12 @@ export default function Overlay() {
                 }
             }
         };
+        window.addEventListener('keydown', onKeyDownCapture, true);
         window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
+        return () => {
+            window.removeEventListener('keydown', onKeyDownCapture, true);
+            window.removeEventListener('keydown', onKeyDown);
+        };
     }, [locked]);
 
     useEffect(() => {
@@ -342,22 +425,176 @@ export default function Overlay() {
     } = computeOverlayContentRect({
         locked,
         viewport:
-            locked || toolbarExpanded
+            locked || toolbarExpanded || pickerWindowExpanded
                 ? computeOverlayViewportFromState(state, viewport, TOOLBAR_HEIGHT)
                 : viewport,
         placement: state?.toolbarPlacement || 'inside',
         toolbarHeight: TOOLBAR_HEIGHT,
     });
+
+    const closePicker = useCallback(async () => {
+        activePickerRef.current = null;
+        setActivePicker(null);
+        setPickerLayout({ openBelowBottomToolbar: false, maxMenuHeight: 200 });
+        const saved = pickerSavedSizeRef.current;
+        pickerSavedSizeRef.current = null;
+        if (saved) {
+            try {
+                await appWindow.setSize(new LogicalSize(saved.width, saved.height));
+            } catch {
+                // Keep going if native resize is unavailable.
+            }
+            if (mountedRef.current) {
+                setPickerWindowExpanded(false);
+            }
+        }
+    }, []);
+
+    closePickerRef.current = closePicker;
+
+    useEffect(() => {
+        if (locked && (activePickerRef.current || pickerSavedSizeRef.current)) {
+            void closePicker();
+        }
+    }, [locked, closePicker]);
+
+    const openPicker = useCallback(
+        async (kind) => {
+            if (activePickerRef.current === kind) {
+                await closePicker();
+                return;
+            }
+            const snapshot = await loadChannelSnapshot();
+            const keys = kind === 'ocr' ? snapshot?.ocrServices || [] : snapshot?.channels || [];
+            if (keys.length === 0) {
+                showNoticeRef.current?.(
+                    t(kind === 'ocr' ? 'overlay.no_other_ocr_service' : 'overlay.no_other_channel')
+                );
+                return;
+            }
+
+            let maxMonitorWidth = Infinity;
+            let maxMonitorHeight = Infinity;
+            try {
+                const monitor = await currentMonitor();
+                const position = await appWindow.outerPosition();
+                const scaleFactor = monitor?.scaleFactor || (await appWindow.scaleFactor()) || 1;
+                if (monitor) {
+                    maxMonitorWidth = Math.max(
+                        window.innerWidth,
+                        (monitor.position.x + monitor.size.width - position.x) / scaleFactor
+                    );
+                    maxMonitorHeight = Math.max(
+                        window.innerHeight,
+                        (monitor.position.y + monitor.size.height - position.y) / scaleFactor
+                    );
+                }
+            } catch {
+                // Fall back to unbounded desired dimensions if monitor query fails.
+            }
+
+            const baseWidth = pickerSavedSizeRef.current?.width ?? window.innerWidth;
+            const baseHeight = pickerSavedSizeRef.current?.height ?? window.innerHeight;
+            const layout = computePickerWindowLayout({
+                itemCount: keys.length,
+                windowWidth: baseWidth,
+                windowHeight: baseHeight,
+                contentTop,
+                contentHeight,
+                toolbarAtBottom,
+                toolbarHeight: TOOLBAR_HEIGHT,
+                maxMonitorWidth,
+                maxMonitorHeight,
+            });
+
+            if (layout.needsResize) {
+                if (!pickerSavedSizeRef.current) {
+                    pickerSavedSizeRef.current = { width: baseWidth, height: baseHeight };
+                }
+                setPickerWindowExpanded(true);
+                try {
+                    await appWindow.setSize(new LogicalSize(layout.targetWidth, layout.targetHeight));
+                } catch {
+                    // Picker remains scrollable inside the current window if resize fails.
+                }
+            } else if (pickerSavedSizeRef.current) {
+                const saved = pickerSavedSizeRef.current;
+                pickerSavedSizeRef.current = null;
+                try {
+                    await appWindow.setSize(new LogicalSize(saved.width, saved.height));
+                } catch {
+                    // Ignore resize failure.
+                }
+                if (mountedRef.current) {
+                    setPickerWindowExpanded(false);
+                }
+            }
+
+            if (mountedRef.current) {
+                setPickerLayout({
+                    openBelowBottomToolbar: layout.openBelowBottomToolbar,
+                    maxMenuHeight: layout.maxMenuHeight,
+                });
+                activePickerRef.current = kind;
+                setActivePicker(kind);
+            }
+        },
+        [closePicker, contentHeight, contentTop, loadChannelSnapshot, t, toolbarAtBottom]
+    );
+
+    const handleSelectPickerItem = useCallback(
+        async (key) => {
+            const kind = activePickerRef.current;
+            await closePicker();
+            if (!key) {
+                return;
+            }
+            if (kind === 'ocr') {
+                await switchOcrService(key);
+            } else if (kind === 'translate') {
+                await switchChannel(key);
+            }
+        },
+        [closePicker, switchChannel, switchOcrService]
+    );
+
+    const pickerItems =
+        activePicker === 'ocr'
+            ? (ocrServices || []).map((key) => ({
+                  key,
+                  label:
+                      ocrServiceNames[key] ||
+                      resolveChannelDisplayName(key, null, { t, serviceType: 'recognize' }),
+              }))
+            : activePicker === 'translate'
+              ? (enabledChannels || []).map((key) => ({
+                    key,
+                    label:
+                        channelNames[key] ||
+                        resolveChannelDisplayName(key, null, { t, serviceType: 'translate' }),
+                }))
+              : [];
+    const pickerActiveKey =
+        activePicker === 'ocr' ? state?.ocrService || 'system' : activePicker === 'translate' ? state?.service : '';
+    const pinnedBottomToolbarTop =
+        toolbarAtBottom && pickerWindowExpanded && pickerLayout.openBelowBottomToolbar
+            ? contentTop + contentHeight
+            : undefined;
     const statusBottom = toolbarAtBottom ? TOOLBAR_HEIGHT : 0;
     // Keep the loading chip out of small selections: at high DPI even a
     // 168×60 physical-pixel selection is only 84×30 CSS px and cannot
     // comfortably contain the recognition/translation label.
     const compactSelection = contentHeight < 48 || contentWidth < 144;
-    const compactToolbar = contentWidth < 190 || contentHeight < TOOLBAR_HEIGHT;
+    const compactToolbar = contentWidth < 214 || contentHeight < TOOLBAR_HEIGHT;
 
     const hasMultipleChannels = Array.isArray(enabledChannels) && enabledChannels.filter(Boolean).length > 1;
     const currentChannelName = state?.service
         ? channelNames[state.service] || resolveChannelDisplayName(state.service, null, { t })
+        : '';
+    const hasMultipleOcrServices = Array.isArray(ocrServices) && ocrServices.filter(Boolean).length > 1;
+    const currentOcrServiceName = state?.ocrService
+        ? ocrServiceNames[state.ocrService] ||
+          resolveChannelDisplayName(state.ocrService, null, { t, serviceType: 'recognize' })
         : '';
     const effectiveThemeMode = overlayTheme || 'auto';
 
@@ -390,6 +627,7 @@ export default function Overlay() {
                 <OverlayToolbar
                     t={t}
                     toolbarAtBottom={toolbarAtBottom}
+                    toolbarTop={pinnedBottomToolbarTop}
                     compactToolbar={compactToolbar}
                     selectionWidth={
                         Number(state?.width) > 0
@@ -397,21 +635,44 @@ export default function Overlay() {
                             : contentWidth
                     }
                     onExpandedChange={setToolbarExpanded}
+                    onBeforeCollapse={closePicker}
                     displayMode={displayMode}
                     pinned={pinned}
+                    activePicker={activePicker}
+                    hasMultipleOcrServices={hasMultipleOcrServices}
+                    currentOcrServiceName={currentOcrServiceName}
+                    onSwitchOcrService={() => void openPicker('ocr')}
                     hasMultipleChannels={hasMultipleChannels}
                     currentChannelName={currentChannelName}
-                    onSwitchChannel={switchChannel}
+                    onSwitchChannel={() => void openPicker('translate')}
                     onAdjustFont={adjustFont}
                     onToggleDisplayMode={() =>
                         setDisplayMode((mode) => (mode === 'original' ? 'translation' : 'original'))
                     }
                     onTogglePin={togglePin}
                     onLock={() => {
+                        void closePicker();
                         setToolbarExpanded(false);
                         flushFontScaleSave();
                         setLocked(true);
                     }}
+                />
+            )}
+            {toolbarVisible && activePicker && (
+                <OverlayServicePicker
+                    title={
+                        activePicker === 'ocr'
+                            ? t('overlay.ocr_service')
+                            : t('overlay.channel')
+                    }
+                    items={pickerItems}
+                    activeKey={pickerActiveKey}
+                    toolbarAtBottom={toolbarAtBottom}
+                    toolbarTop={contentTop + contentHeight}
+                    openBelowBottomToolbar={pickerLayout.openBelowBottomToolbar}
+                    maxHeight={pickerLayout.maxMenuHeight}
+                    onSelect={(key) => void handleSelectPickerItem(key)}
+                    onClose={() => void closePicker()}
                 />
             )}
             {pinned && locked && (
@@ -514,12 +775,14 @@ export default function Overlay() {
                 locked={locked}
                 statusBottom={statusBottom}
                 hotkeyLabel={state?.overlayHotkey || ''}
+                hasMultipleOcrServices={hasMultipleOcrServices}
                 onRetryOcr={retryOcr}
+                onSwitchOcrService={() => void openPicker('ocr')}
                 onReselect={reselect}
                 onOpenSettings={openSettings}
                 onRetryAfterConfig={retryAfterConfig}
                 onRetryFailed={() => retryFailed()}
-                onSwitchChannel={switchChannel}
+                onSwitchChannel={() => void openPicker('translate')}
                 onCopyError={copyError}
                 onDismiss={() => setStatus(null)}
                 onRefresh={() => refreshRef.current?.()}

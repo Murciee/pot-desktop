@@ -34,3 +34,11 @@ body,
 .overlay-toolbar::-webkit-scrollbar {
     display: none;
 }
+
+.overlay-picker-item {
+    transition: background-color 0.12s ease;
+}
+
+.overlay-picker-item:hover {
+    background: rgba(255, 255, 255, 0.14) !important;
+}

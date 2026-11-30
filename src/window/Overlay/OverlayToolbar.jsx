@@ -3,6 +3,7 @@ import React from 'react';
 import {
     MdAdd,
     MdClose,
+    MdDocumentScanner,
     MdExpandLess,
     MdLock,
     MdMoreHoriz,
@@ -58,11 +59,17 @@ function ToolButton({ title, onClick, active = false, disabled = false, children
 export function OverlayToolbar({
     t,
     toolbarAtBottom,
+    toolbarTop,
     compactToolbar,
     selectionWidth,
     onExpandedChange,
+    onBeforeCollapse,
     displayMode,
     pinned,
+    activePicker,
+    hasMultipleOcrServices,
+    currentOcrServiceName,
+    onSwitchOcrService,
     hasMultipleChannels,
     currentChannelName,
     onSwitchChannel,
@@ -77,6 +84,7 @@ export function OverlayToolbar({
         if (next) {
             onExpandedChange?.(true);
         } else {
+            await onBeforeCollapse?.();
             setExpanded(false);
         }
         let resized = false;
@@ -89,8 +97,8 @@ export function OverlayToolbar({
                       selectionWidth,
                       (monitor.position.x + monitor.size.width - position.x) / scaleFactor
                   )
-                : 220;
-            const width = next ? Math.min(220, maxWidth) : selectionWidth;
+                : 244;
+            const width = next ? Math.min(244, maxWidth) : selectionWidth;
             await appWindow.setSize(new LogicalSize(Math.max(selectionWidth, width), window.innerHeight));
             resized = true;
         } catch {
@@ -108,8 +116,8 @@ export function OverlayToolbar({
             className='overlay-toolbar'
             style={{
                 position: 'absolute',
-                top: toolbarAtBottom ? 'auto' : 0,
-                bottom: toolbarAtBottom ? 0 : 'auto',
+                top: typeof toolbarTop === 'number' ? toolbarTop : toolbarAtBottom ? 'auto' : 0,
+                bottom: typeof toolbarTop === 'number' ? 'auto' : toolbarAtBottom ? 0 : 'auto',
                 left: 0,
                 right: 0,
                 height: 32,
@@ -146,6 +154,19 @@ export function OverlayToolbar({
                             <MdExpandLess size={16} />
                         </ToolButton>
                     )}
+                    {hasMultipleOcrServices && (
+                        <ToolButton
+                            title={
+                                currentOcrServiceName
+                                    ? `${t('overlay.switch_ocr_service')} (${currentOcrServiceName})`
+                                    : t('overlay.switch_ocr_service')
+                            }
+                            active={activePicker === 'ocr'}
+                            onClick={onSwitchOcrService}
+                        >
+                            <MdDocumentScanner size={14} />
+                        </ToolButton>
+                    )}
                     {hasMultipleChannels && (
                         <ToolButton
                             title={
@@ -153,6 +174,7 @@ export function OverlayToolbar({
                                     ? `${t('overlay.switch_channel')} (${currentChannelName})`
                                     : t('overlay.switch_channel')
                             }
+                            active={activePicker === 'translate'}
                             onClick={onSwitchChannel}
                         >
                             <MdSwapHoriz size={15} />

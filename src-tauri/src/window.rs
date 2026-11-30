@@ -1726,15 +1726,27 @@ fn overlay_model() -> String {
 }
 
 fn overlay_ocr_service() -> String {
-    if let Some(service) = get("overlay_ocr_service").and_then(|v| v.as_str().map(|s| s.to_string())) {
-        if !service.is_empty() {
-            return service;
-        }
+    let configured = get("overlay_ocr_service")
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
+    let service_list: Vec<String> = get("recognize_service_list")
+        .and_then(|v| {
+            v.as_array().map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let resolved = resolve_overlay_service_instance(
+        configured.as_deref(),
+        &service_list,
+        is_service_instance_enabled,
+    );
+    if resolved.is_empty() {
+        "system".to_string()
+    } else {
+        resolved
     }
-    get("recognize_service_list")
-        .and_then(|v| v.as_array().and_then(|list| list.first().cloned()))
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "system".to_string())
 }
 
 fn overlay_target_language() -> String {

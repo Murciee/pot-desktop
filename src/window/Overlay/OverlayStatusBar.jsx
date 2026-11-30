@@ -31,7 +31,9 @@ export function OverlayStatusBar({
     locked,
     statusBottom,
     hotkeyLabel,
+    hasMultipleOcrServices,
     onRetryOcr,
+    onSwitchOcrService,
     onReselect,
     onOpenSettings,
     onRetryAfterConfig,
@@ -55,9 +57,16 @@ export function OverlayStatusBar({
             case 'no_text':
                 return [
                     <StatusButton key='retry' label={t('overlay.retry')} onClick={onRetryOcr} primary />,
+                    hasMultipleOcrServices && (
+                        <StatusButton
+                            key='switch-ocr'
+                            label={t('overlay.switch_ocr_service')}
+                            onClick={onSwitchOcrService}
+                        />
+                    ),
                     <StatusButton key='reselect' label={t('overlay.reselect')} onClick={onReselect} />,
                     <StatusButton key='close' label={t('overlay.close')} onClick={() => appWindow.close()} />,
-                ];
+                ].filter(Boolean);
             case 'no_service':
                 return [
                     <StatusButton

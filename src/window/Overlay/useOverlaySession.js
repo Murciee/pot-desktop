@@ -16,7 +16,7 @@ import {
 } from '../../utils/overlay_layout';
 import { recognizeOverlay } from '../../utils/overlay_ocr';
 import { getServiceName } from '../../utils/service_instance';
-import { setConfigValues } from '../../utils/store';
+import { setConfigValue, setConfigValues } from '../../utils/store';
 import {
     seedTranslateCache,
     translateWithService,
@@ -76,8 +76,11 @@ function chunkTargetsForBatch(targets) {
 export function useOverlaySession({
     t,
     translateServiceList,
+    recognizeServiceList,
     enabledChannels,
     channelNames,
+    ocrServices,
+    ocrServiceNames,
     loadChannelSnapshot,
     overlayConcurrency,
     setLocked,
@@ -96,6 +99,7 @@ export function useOverlaySession({
     const tRef = useRef(t);
     const concurrencyRef = useRef(overlayConcurrency);
     const channelNamesRef = useRef(channelNames || {});
+    const ocrServiceNamesRef = useRef(ocrServiceNames || {});
     const blocksRef = useRef([]);
     const stateRef = useRef(null);
     const statusRef = useRef(null);
@@ -104,6 +108,7 @@ export function useOverlaySession({
     tRef.current = t;
     concurrencyRef.current = overlayConcurrency;
     channelNamesRef.current = channelNames || {};
+    ocrServiceNamesRef.current = ocrServiceNames || {};
     blocksRef.current = blocks;
     stateRef.current = state;
     statusRef.current = status;
@@ -435,8 +440,14 @@ export function useOverlaySession({
                     if (isStale()) {
                         return;
                     }
-                    const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
-                    logError(`[overlay] OCR failed: ${detail}`);
+                    const rawDetail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
+                    const ocrKey = overlayState.ocrService || 'system';
+                    const ocrLabel =
+                        ocrServiceNamesRef.current?.[ocrKey] ||
+                        resolveChannelDisplayName(ocrKey, null, { t: tr, serviceType: 'recognize' }) ||
+                        ocrKey;
+                    const detail = `${tr('overlay.ocr_service')}: ${ocrLabel}\n${rawDetail}`;
+                    logError(`[overlay] OCR failed (${ocrLabel}): ${rawDetail}`);
                     setPhase('ready');
                     await safeShow();
                     setStatus({
@@ -753,7 +764,7 @@ export function useOverlaySession({
         await retryFailed();
     }, [loadLatestOverlayState, retryFailed, setLocked]);
 
-    const switchChannel = useCallback(async () => {
+    const switchChannel = useCallback(async (targetKey) => {
         if (busyRef.current) {
             return;
         }
@@ -785,7 +796,11 @@ export function useOverlaySession({
             return;
         }
         const current = currentState.service;
-        const next = pickNextChannel(list, current);
+        const explicitTarget = typeof targetKey === 'string' && targetKey.trim() !== '' ? targetKey : null;
+        if (explicitTarget && explicitTarget === current) {
+            return;
+        }
+        const next = explicitTarget || pickNextChannel(list, current);
         if (!next) {
             showNotice(tr('overlay.no_other_channel'));
             return;
@@ -816,6 +831,65 @@ export function useOverlaySession({
         setLocked,
         showNotice,
         translateServiceList,
+    ]);
+
+    const switchOcrService = useCallback(async (targetKey) => {
+        if (busyRef.current) {
+            return;
+        }
+        const tr = tRef.current;
+        const latest = await loadLatestOverlayState();
+        const currentState = latest || stateRef.current;
+        const fallbackList = Array.isArray(recognizeServiceList) ? recognizeServiceList.filter(Boolean) : [];
+        let list = Array.isArray(ocrServices) ? ocrServices.filter(Boolean) : fallbackList;
+        let names = ocrServiceNamesRef.current || {};
+        if (typeof loadChannelSnapshot === 'function') {
+            try {
+                const snapshot = await loadChannelSnapshot();
+                if (Array.isArray(snapshot?.ocrServices)) {
+                    list = snapshot.ocrServices;
+                }
+                if (snapshot?.ocrNames && typeof snapshot.ocrNames === 'object') {
+                    names = snapshot.ocrNames;
+                }
+            } catch (e) {
+                logError(`[overlay] refresh OCR service list failed: ${e?.toString?.() ?? String(e)}`);
+            }
+        }
+        if (!currentState || list.length === 0) {
+            showNotice(tr('overlay.no_other_ocr_service'));
+            return;
+        }
+        const current = currentState.ocrService || 'system';
+        const explicitTarget = typeof targetKey === 'string' && targetKey.trim() !== '' ? targetKey : null;
+        if (explicitTarget && explicitTarget === current) {
+            return;
+        }
+        const next = explicitTarget || pickNextChannel(list, current);
+        if (!next) {
+            showNotice(tr('overlay.no_other_ocr_service'));
+            return;
+        }
+        try {
+            await setConfigValue('overlay_ocr_service', next);
+            void emit('overlay_ocr_service_changed', next);
+        } catch (e) {
+            logError(`[overlay] save OCR service failed: ${e?.toString?.() ?? String(e)}`);
+        }
+        const nextState = { ...currentState, ocrService: next };
+        setState(nextState);
+        stateRef.current = nextState;
+        const nextLabel =
+            names[next] || resolveChannelDisplayName(next, null, { t: tr, serviceType: 'recognize' });
+        showNotice(tr('overlay.switching_ocr_service', { service: nextLabel }));
+        await runOverlay(nextState);
+    }, [
+        loadChannelSnapshot,
+        loadLatestOverlayState,
+        ocrServices,
+        recognizeServiceList,
+        runOverlay,
+        showNotice,
     ]);
 
     const refresh = useCallback(async () => {
@@ -986,6 +1060,7 @@ export function useOverlaySession({
         retryBlock,
         retryAfterConfig,
         switchChannel,
+        switchOcrService,
         copyText,
         copyError,
     };

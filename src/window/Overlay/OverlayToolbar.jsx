@@ -64,6 +64,7 @@ export function OverlayToolbar({
     displayMode,
     pinned,
     hasMultipleChannels,
+    currentChannelName,
     onSwitchChannel,
     onAdjustFont,
     onToggleDisplayMode,
@@ -146,7 +147,14 @@ export function OverlayToolbar({
                         </ToolButton>
                     )}
                     {hasMultipleChannels && (
-                        <ToolButton title={t('overlay.switch_channel')} onClick={onSwitchChannel}>
+                        <ToolButton
+                            title={
+                                currentChannelName
+                                    ? `${t('overlay.switch_channel')} (${currentChannelName})`
+                                    : t('overlay.switch_channel')
+                            }
+                            onClick={onSwitchChannel}
+                        >
                             <MdSwapHoriz size={15} />
                         </ToolButton>
                     )}

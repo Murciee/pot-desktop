@@ -1,5 +1,6 @@
 import { appWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
+import { BaseDirectory, readTextFile } from '@tauri-apps/api/fs';
 import { invoke } from '@tauri-apps/api';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from 'next-themes';
@@ -8,7 +9,9 @@ import { MdPushPin } from 'react-icons/md';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { setConfigValue, store } from '../../utils/store';
+import { filterEnabledChannels, resolveChannelDisplayName } from '../../utils/overlay_channel';
 import { computeOverlayContentRect, computeOverlayViewportFromState } from '../../utils/overlay_layout';
+import { getServiceName, whetherPluginService } from '../../utils/service_instance';
 import { useConfig } from '../../hooks';
 import { OverlayBlock } from './OverlayBlock';
 import { OverlayStatusBar } from './OverlayStatusBar';
@@ -35,18 +38,38 @@ export default function Overlay() {
     const [pinned, setPinned] = useState(false);
     const [toolbarExpanded, setToolbarExpanded] = useState(false);
     const [enabledChannels, setEnabledChannels] = useState(null);
+    const [channelNames, setChannelNames] = useState({});
     const [fontScale, setFontScale] = useState(1);
     const [displayMode, setDisplayMode] = useState('translation');
     const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
 
+    const mountedRef = useRef(true);
+    const pluginDisplayCacheRef = useRef(new Map());
     const fontScaleRef = useRef(fontScale);
     const localFontEditedRef = useRef(false);
     const fontSaveTimerRef = useRef(null);
     fontScaleRef.current = fontScale;
 
-    const loadEnabledChannels = useCallback(async () => {
-        const list = Array.isArray(translateServiceList) ? translateServiceList.filter(Boolean) : [];
-        const enabled = [];
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const loadChannelSnapshot = useCallback(async () => {
+        let rawList = translateServiceList;
+        try {
+            const storedList = await store.get('translate_service_list');
+            if (Array.isArray(storedList)) {
+                rawList = storedList;
+            }
+        } catch (e) {
+            logError(`[overlay] read translate service list failed: ${e?.toString?.() ?? String(e)}`);
+        }
+        const list = Array.isArray(rawList) ? rawList.filter(Boolean) : [];
+        const configByKey = {};
+        const names = {};
         for (const instanceKey of list) {
             let config = {};
             try {
@@ -54,30 +77,53 @@ export default function Overlay() {
             } catch (e) {
                 logError(`[overlay] read service config failed: ${e?.toString?.() ?? String(e)}`);
             }
-            if (config['enable'] ?? true) {
-                enabled.push(instanceKey);
+            configByKey[instanceKey] = config;
+            let pluginDisplay = '';
+            const customName = typeof config?.instanceName === 'string' ? config.instanceName.trim() : '';
+            if (!customName && whetherPluginService(instanceKey)) {
+                const pluginName = getServiceName(instanceKey);
+                if (pluginDisplayCacheRef.current.has(pluginName)) {
+                    pluginDisplay = pluginDisplayCacheRef.current.get(pluginName);
+                } else {
+                    try {
+                        const info = JSON.parse(
+                            await readTextFile(`plugins/translate/${pluginName}/info.json`, {
+                                dir: BaseDirectory.AppConfig,
+                            })
+                        );
+                        pluginDisplay = typeof info?.display === 'string' ? info.display : '';
+                    } catch {
+                        pluginDisplay = '';
+                    }
+                    pluginDisplayCacheRef.current.set(pluginName, pluginDisplay);
+                }
             }
+            names[instanceKey] = resolveChannelDisplayName(instanceKey, config, { t, pluginDisplay });
         }
-        return enabled;
-    }, [translateServiceList]);
+        const channels = filterEnabledChannels(list, configByKey);
+        if (mountedRef.current) {
+            setEnabledChannels(channels);
+            setChannelNames(names);
+        }
+        return { channels, names };
+    }, [t, translateServiceList]);
 
     useEffect(() => {
-        let disposed = false;
-        void loadEnabledChannels().then((enabled) => {
-            if (!disposed) {
-                setEnabledChannels(enabled);
-            }
-        });
-        return () => {
-            disposed = true;
-        };
-    }, [loadEnabledChannels]);
+        void loadChannelSnapshot();
+    }, [loadChannelSnapshot]);
+
+    useEffect(() => {
+        if (!locked) {
+            void loadChannelSnapshot();
+        }
+    }, [locked, loadChannelSnapshot]);
 
     const session = useOverlaySession({
         t,
         translateServiceList,
         enabledChannels,
-        loadEnabledChannels,
+        channelNames,
+        loadChannelSnapshot,
         overlayConcurrency,
         setLocked,
     });
@@ -90,6 +136,7 @@ export default function Overlay() {
         setStatus,
         copyNotice,
         showNotice,
+        loadLatestOverlayState,
         init,
         refresh,
         retryOcr,
@@ -164,14 +211,7 @@ export default function Overlay() {
                 logError(`[overlay] toolbar sync failed: ${e?.toString?.() ?? String(e)}`);
             }
             if (!cancelled) {
-                try {
-                    const latest = await invoke('refresh_overlay_state');
-                    if (!cancelled) {
-                        setState(latest);
-                    }
-                } catch (e) {
-                    logError(`[overlay] geometry refresh failed: ${e?.toString?.() ?? String(e)}`);
-                }
+                await loadLatestOverlayState();
             }
             if (!cancelled && !locked) {
                 appWindow.setFocus().catch(() => {});
@@ -181,7 +221,7 @@ export default function Overlay() {
         return () => {
             cancelled = true;
         };
-    }, [locked]);
+    }, [locked, loadLatestOverlayState]);
 
     useEffect(() => {
         if (!locked || !state) {
@@ -316,6 +356,9 @@ export default function Overlay() {
     const compactToolbar = contentWidth < 190 || contentHeight < TOOLBAR_HEIGHT;
 
     const hasMultipleChannels = Array.isArray(enabledChannels) && enabledChannels.filter(Boolean).length > 1;
+    const currentChannelName = state?.service
+        ? channelNames[state.service] || resolveChannelDisplayName(state.service, null, { t })
+        : '';
     const effectiveThemeMode = overlayTheme || 'auto';
 
     const readyBlockCount = blocks.filter((b) => Boolean(b.translated) || Boolean(b.error)).length;
@@ -357,6 +400,7 @@ export default function Overlay() {
                     displayMode={displayMode}
                     pinned={pinned}
                     hasMultipleChannels={hasMultipleChannels}
+                    currentChannelName={currentChannelName}
                     onSwitchChannel={switchChannel}
                     onAdjustFont={adjustFont}
                     onToggleDisplayMode={() =>

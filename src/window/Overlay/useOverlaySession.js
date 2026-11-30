@@ -1,9 +1,11 @@
 import { appWindow } from '@tauri-apps/api/window';
+import { emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api';
 import { writeText } from '@tauri-apps/api/clipboard';
 import { info, error as logError } from 'tauri-plugin-log-api';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { pickNextChannel, resolveChannelDisplayName } from '../../utils/overlay_channel';
 import {
     formatBatchPrompt,
     isBatchFriendlyService,
@@ -14,7 +16,7 @@ import {
 } from '../../utils/overlay_layout';
 import { recognizeOverlay } from '../../utils/overlay_ocr';
 import { getServiceName } from '../../utils/service_instance';
-import { setConfigValue } from '../../utils/store';
+import { setConfigValues } from '../../utils/store';
 import {
     seedTranslateCache,
     translateWithService,
@@ -75,7 +77,8 @@ export function useOverlaySession({
     t,
     translateServiceList,
     enabledChannels,
-    loadEnabledChannels,
+    channelNames,
+    loadChannelSnapshot,
     overlayConcurrency,
     setLocked,
 }) {
@@ -92,6 +95,7 @@ export function useOverlaySession({
     const busyRef = useRef(false);
     const tRef = useRef(t);
     const concurrencyRef = useRef(overlayConcurrency);
+    const channelNamesRef = useRef(channelNames || {});
     const blocksRef = useRef([]);
     const stateRef = useRef(null);
     const statusRef = useRef(null);
@@ -99,6 +103,7 @@ export function useOverlaySession({
 
     tRef.current = t;
     concurrencyRef.current = overlayConcurrency;
+    channelNamesRef.current = channelNames || {};
     blocksRef.current = blocks;
     stateRef.current = state;
     statusRef.current = status;
@@ -169,10 +174,14 @@ export function useOverlaySession({
                       failed: result.failed,
                       total: totalCount,
                   });
+            const channelLabel =
+                (service && channelNamesRef.current?.[service]) ||
+                resolveChannelDisplayName(service, null, { t: tr }) ||
+                service;
             setStatus({
                 kind: allFailed ? 'all_failed' : 'partial_failed',
                 message,
-                detail: buildDiagnostic(tr, service, result),
+                detail: buildDiagnostic(tr, channelLabel, result),
             });
             if (allFailed) {
                 setLocked(false);
@@ -753,12 +762,19 @@ export function useOverlaySession({
         const currentState = latest || stateRef.current;
         const allList = Array.isArray(translateServiceList) ? translateServiceList.filter(Boolean) : [];
         // Only switched-on channels take part in the overlay channel cycle; the
-        // enable flags are re-read on demand so toggling them in settings while
-        // this overlay stays open is honoured.
+        // enable flags and display names are re-read on demand so changes in
+        // settings while this overlay stays open are honoured immediately.
         let list = Array.isArray(enabledChannels) ? enabledChannels.filter(Boolean) : allList;
-        if (typeof loadEnabledChannels === 'function') {
+        let names = channelNamesRef.current || {};
+        if (typeof loadChannelSnapshot === 'function') {
             try {
-                list = await loadEnabledChannels();
+                const snapshot = await loadChannelSnapshot();
+                if (Array.isArray(snapshot?.channels)) {
+                    list = snapshot.channels;
+                }
+                if (snapshot?.names && typeof snapshot.names === 'object') {
+                    names = snapshot.names;
+                }
             } catch (e) {
                 logError(`[overlay] refresh channel list failed: ${e?.toString?.() ?? String(e)}`);
             }
@@ -769,34 +785,32 @@ export function useOverlaySession({
             return;
         }
         const current = currentState.service;
-        const index = list.indexOf(current);
-        let next = null;
-        for (let step = 1; step <= list.length; step += 1) {
-            const candidate = list[(Math.max(index, -1) + step) % list.length];
-            if (candidate && candidate !== current) {
-                next = candidate;
-                break;
-            }
-        }
+        const next = pickNextChannel(list, current);
         if (!next) {
             showNotice(tr('overlay.no_other_channel'));
             return;
         }
         try {
-            await setConfigValue('overlay_service_instance', next);
+            await setConfigValues({
+                overlay_service_instance: next,
+                overlay_model: '',
+            });
+            void emit('overlay_service_instance_changed', next);
+            void emit('overlay_model_changed', '');
         } catch (e) {
             logError(`[overlay] save channel failed: ${e?.toString?.() ?? String(e)}`);
         }
         const nextState = { ...currentState, service: next, model: '' };
         setState(nextState);
         stateRef.current = nextState;
-        showNotice(tr('overlay.switching_channel', { channel: getServiceName(next) }));
+        const nextLabel = names[next] || resolveChannelDisplayName(next, null, { t: tr });
+        showNotice(tr('overlay.switching_channel', { channel: nextLabel }));
         const allTranslated =
             blocksRef.current.length > 0 && blocksRef.current.every((b) => !b.error && b.translated);
         await retryFailed(next, { forceAll: allTranslated });
     }, [
         enabledChannels,
-        loadEnabledChannels,
+        loadChannelSnapshot,
         loadLatestOverlayState,
         retryFailed,
         setLocked,
@@ -964,6 +978,7 @@ export function useOverlaySession({
         setStatus,
         copyNotice,
         showNotice,
+        loadLatestOverlayState,
         init,
         refresh,
         retryOcr,

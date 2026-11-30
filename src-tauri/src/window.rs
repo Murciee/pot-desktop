@@ -1668,16 +1668,55 @@ fn overlay_ocr_lang() -> String {
         .unwrap_or_else(|| "auto".to_string())
 }
 
-fn overlay_service_instance() -> String {
-    if let Some(service) = get("overlay_service_instance").and_then(|v| v.as_str().map(|s| s.to_string())) {
-        if !service.is_empty() {
-            return service;
+fn resolve_overlay_service_instance<F>(
+    configured: Option<&str>,
+    service_list: &[String],
+    mut is_enabled: F,
+) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    if let Some(service) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        if service_list.is_empty() || service_list.iter().any(|item| item == service) {
+            return service.to_string();
         }
     }
-    get("translate_service_list")
-        .and_then(|v| v.as_array().and_then(|list| list.first().cloned()))
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
+    if let Some(first_enabled) = service_list
+        .iter()
+        .find(|item| !item.is_empty() && is_enabled(item))
+    {
+        return first_enabled.clone();
+    }
+    service_list
+        .iter()
+        .find(|item| !item.is_empty())
+        .cloned()
         .unwrap_or_default()
+}
+
+fn is_service_instance_enabled(instance_key: &str) -> bool {
+    get(instance_key)
+        .and_then(|v| v.get("enable").and_then(|flag| flag.as_bool()))
+        .unwrap_or(true)
+}
+
+fn overlay_service_instance() -> String {
+    let configured = get("overlay_service_instance")
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
+    let service_list: Vec<String> = get("translate_service_list")
+        .and_then(|v| {
+            v.as_array().map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    resolve_overlay_service_instance(
+        configured.as_deref(),
+        &service_list,
+        is_service_instance_enabled,
+    )
 }
 
 fn overlay_model() -> String {
@@ -1712,7 +1751,8 @@ fn overlay_target_language() -> String {
 mod geometry_tests {
     use super::{
         build_overlay_toolbar_layout, overlay_window_rect_for, pick_overlay_toolbar_placement,
-        resolve_synced_content_rect, OverlayState, OverlayToolbarLayout,
+        resolve_overlay_service_instance, resolve_synced_content_rect, OverlayState,
+        OverlayToolbarLayout,
     };
 
     fn overlay_state(screen_y: i32, height: u32, placement: &str) -> OverlayState {
@@ -1794,6 +1834,37 @@ mod geometry_tests {
         };
         let rect_both = resolve_synced_content_rect(131, 210, 500, 300, 400, 340, 1.0, &shifted_layout, true, true);
         assert_eq!(rect_both, (520, 332, 380, 308));
+    }
+
+    #[test]
+    fn resolve_overlay_service_instance_guards_stale_and_prefers_enabled() {
+        let list = vec![
+            "openai@disabled".to_string(),
+            "openai@wb".to_string(),
+            "openai@grok".to_string(),
+        ];
+        let is_enabled = |key: &str| key != "openai@disabled";
+
+        // Explicit existing channel is preserved.
+        assert_eq!(
+            resolve_overlay_service_instance(Some("openai@grok"), &list, is_enabled),
+            "openai@grok"
+        );
+        // Deleted channel falls back to first enabled channel.
+        assert_eq!(
+            resolve_overlay_service_instance(Some("openai@removed"), &list, is_enabled),
+            "openai@wb"
+        );
+        // Empty ("follow list") picks first enabled channel rather than disabled first item.
+        assert_eq!(
+            resolve_overlay_service_instance(Some(""), &list, is_enabled),
+            "openai@wb"
+        );
+        // If all channels are disabled, falls back to first entry.
+        assert_eq!(
+            resolve_overlay_service_instance(None, &list, |_| false),
+            "openai@disabled"
+        );
     }
 }
 

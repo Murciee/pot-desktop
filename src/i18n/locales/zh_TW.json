@@ -400,6 +400,17 @@
                     "apisecret": "API Secret",
                     "apikey": "API Key"
                 },
+                "paddleocr_aistudio": {
+                    "title": "PaddleOCR (AI Studio)",
+                    "api_url": "API 位址",
+                    "api_url_placeholder": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                    "model": "模型",
+                    "model_select": "預設",
+                    "token": "存取權杖 (Token)",
+                    "use_doc_orientation_classify": "文件方向矯正",
+                    "use_doc_unwarping": "文件去畸變",
+                    "use_textline_orientation": "文字行方向矯正"
+                },
                 "simple_latex_ocr": {
                     "title": "Simple LaTeX",
                     "token": "Token"

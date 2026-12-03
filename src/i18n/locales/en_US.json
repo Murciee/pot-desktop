@@ -487,6 +487,17 @@
                     "models_fetched": "Fetched {{count}} models",
                     "models_failed": "Failed to fetch models: "
                 },
+                "paddleocr_aistudio": {
+                    "title": "PaddleOCR (AI Studio)",
+                    "api_url": "API URL",
+                    "api_url_placeholder": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                    "model": "Model",
+                    "model_select": "Presets",
+                    "token": "Access Token",
+                    "use_doc_orientation_classify": "Document Orientation",
+                    "use_doc_unwarping": "Document Unwarping",
+                    "use_textline_orientation": "Textline Orientation"
+                },
                 "simple_latex_ocr": {
                     "title": "Simple LaTeX",
                     "token": "Token"

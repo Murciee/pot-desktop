@@ -23,6 +23,7 @@ const BUILTIN_RECOGNIZE_LIST: &[&str] = &[
     "iflytek_intsig_ocr",
     "iflytek_latex_ocr",
     "openai_ocr",
+    "paddleocr_aistudio",
     "qrcode",
     "simple_latex_ocr",
     "system",
@@ -443,6 +444,7 @@ mod tests {
     #[test]
     fn builtin_recognize_list_includes_openai_ocr_and_system() {
         assert!(BUILTIN_RECOGNIZE_LIST.contains(&"openai_ocr"));
+        assert!(BUILTIN_RECOGNIZE_LIST.contains(&"paddleocr_aistudio"));
         assert!(BUILTIN_RECOGNIZE_LIST.contains(&"system"));
     }
 
@@ -450,6 +452,7 @@ mod tests {
     fn filter_available_services_preserves_openai_ocr_and_installed_plugins() {
         let services = vec![
             "openai_ocr@abc".to_string(),
+            "paddleocr_aistudio@def".to_string(),
             "system".to_string(),
             "plugin.com.pot-app.installed@1".to_string(),
             "plugin.com.pot-app.removed@2".to_string(),
@@ -461,6 +464,7 @@ mod tests {
             filtered,
             vec![
                 "openai_ocr@abc".to_string(),
+                "paddleocr_aistudio@def".to_string(),
                 "system".to_string(),
                 "plugin.com.pot-app.installed@1".to_string(),
             ]

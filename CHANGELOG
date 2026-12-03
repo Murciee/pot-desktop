@@ -1,3 +1,13 @@
+## 3.1.1 (2026-12-03)
+
+### 新增功能：
+
+-   **新增内置 PaddleOCR (AI Studio) 文字识别服务**：支持百度 AI Studio 飞桨 PaddleOCR 云端 API，自动识别并兼容 v2 异步任务接口（`/api/v2/ocr/jobs`，默认 `PP-OCRv5` 并支持预设切换 `PaddleOCR-VL-1.5`、`PaddleOCR-VL`、`PP-StructureV3`）与同步产线接口（`/ocr`、`/layout-parsing`）；内置基于 `rec_boxes` / `dt_polys` 坐标的竖排中日文从右到左、列内从上到下阅读顺序自动重排，适用于漫画等竖排截图识别与覆盖翻译。
+
+### 优化改进：
+
+-   **覆盖翻译设置页图标更新**：偏好设置左侧边栏「覆盖翻译」入口更换为文档扫描图标（`MdDocumentScanner`）。
+
 ## 3.1.0 (2026-11-30)
 
 ### 新增功能：

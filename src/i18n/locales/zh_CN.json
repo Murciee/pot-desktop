@@ -487,6 +487,17 @@
                     "models_fetched": "已获取 {{count}} 个模型",
                     "models_failed": "拉取模型失败："
                 },
+                "paddleocr_aistudio": {
+                    "title": "PaddleOCR (AI Studio)",
+                    "api_url": "API 地址",
+                    "api_url_placeholder": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                    "model": "模型",
+                    "model_select": "预设",
+                    "token": "访问令牌 (Token)",
+                    "use_doc_orientation_classify": "文档方向矫正",
+                    "use_doc_unwarping": "文档去畸变",
+                    "use_textline_orientation": "文本行方向矫正"
+                },
                 "simple_latex_ocr": {
                     "title": "Simple LaTeX",
                     "token": "Token"

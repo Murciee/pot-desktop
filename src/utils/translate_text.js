@@ -181,7 +181,12 @@ export async function translateWithService(
 
     let timeoutId;
     let abortHandler;
-    const racers = [doTranslate(instanceKey, text, from, to, detectLang, config)];
+    const requestPromise = doTranslate(instanceKey, text, from, to, detectLang, config);
+    const racers = [requestPromise];
+    if (timeoutMs > 0 || signal) {
+        // Avoid unhandled rejections if a timed-out or aborted request rejects later.
+        requestPromise.catch(() => {});
+    }
 
     if (timeoutMs > 0) {
         racers.push(

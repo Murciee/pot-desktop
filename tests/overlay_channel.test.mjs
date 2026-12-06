@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    applyPendingStateOverrides,
     computePickerWindowLayout,
     filterEnabledChannels,
     pickNextChannel,
+    raceWithAbort,
     resolveChannelDisplayName,
+    resolveChannelSwitchAction,
 } from '../src/utils/overlay_channel.js';
 
 test('resolveChannelDisplayName prefers custom instanceName over raw service prefix', () => {
@@ -159,4 +162,154 @@ test('computePickerWindowLayout expands tiny selections and handles top/bottom t
     assert.equal(shortBottom.needsResize, true);
     assert.equal(shortBottom.openBelowBottomToolbar, true);
     assert.ok(shortBottom.targetHeight >= 80 + 170);
+});
+
+test('raceWithAbort aborts stuck requests immediately and ignores late rejections', async () => {
+    const controller = new AbortController();
+    let rejectLate;
+    const stuckPromise = new Promise((_, reject) => {
+        rejectLate = reject;
+    });
+
+    const raced = raceWithAbort(stuckPromise, controller.signal, 'OCR request aborted');
+    controller.abort();
+
+    await assert.rejects(raced, (err) => err?.name === 'AbortError' && err?.message === 'OCR request aborted');
+
+    // Late failure after abort must not trigger an unhandled rejection.
+    rejectLate(new Error('late network timeout'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Already-aborted signal must reject immediately without running the factory.
+    let called = false;
+    await assert.rejects(
+        raceWithAbort(() => {
+            called = true;
+            return Promise.resolve('ok');
+        }, controller.signal),
+        (err) => err?.name === 'AbortError'
+    );
+    assert.equal(called, false);
+
+    // Non-aborted promise resolves normally.
+    const liveController = new AbortController();
+    assert.equal(await raceWithAbort(Promise.resolve('hello'), liveController.signal), 'hello');
+});
+
+test('applyPendingStateOverrides preserves in-flight OCR and channel switches over stale state', () => {
+    const stale = { ocrService: 'paddleocr_aistudio', service: 'openai@1', model: 'gpt-4o-mini', width: 200 };
+    assert.equal(applyPendingStateOverrides(stale, {}), stale);
+
+    const merged = applyPendingStateOverrides(stale, {
+        ocrService: { value: 'system', token: 2 },
+        translate: { service: 'deepl', model: '', token: 3 },
+    });
+    assert.deepEqual(merged, {
+        ocrService: 'system',
+        service: 'deepl',
+        model: '',
+        width: 200,
+    });
+    // Original object stays immutable.
+    assert.equal(stale.ocrService, 'paddleocr_aistudio');
+    assert.equal(stale.service, 'openai@1');
+});
+
+test('resolveChannelSwitchAction handles switching during OCR, active translation, partial failure, and empty errors', () => {
+    // Switching translate channel while OCR is running defers to OCR completion.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'recognizing',
+            blockCount: 0,
+            startedDuringOcr: true,
+            nextService: 'deepl',
+        }),
+        { action: 'defer_to_ocr', forceAll: false }
+    );
+
+    // If OCR finished during config save and already started translating with the new channel, do not restart.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'translating',
+            blockCount: 3,
+            startedDuringOcr: true,
+            activeTranslateService: 'deepl',
+            lastTranslatedService: 'deepl',
+            nextService: 'deepl',
+        }),
+        { action: 'none', forceAll: false }
+    );
+
+    // If OCR finished during config save and cache hit already finished with the new channel, do not restart.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'ready',
+            blockCount: 3,
+            allTranslated: true,
+            startedDuringOcr: true,
+            activeTranslateService: '',
+            lastTranslatedService: 'deepl',
+            nextService: 'deepl',
+        }),
+        { action: 'none', forceAll: false }
+    );
+
+    // If OCR finished with the old channel before override applied, re-translate all blocks with the new channel.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'translating',
+            blockCount: 3,
+            startedDuringOcr: true,
+            activeTranslateService: 'openai@1',
+            lastTranslatedService: 'openai@1',
+            nextService: 'deepl',
+        }),
+        { action: 'retranslate', forceAll: true }
+    );
+
+    // Interrupting a stuck translation re-translates all blocks with the new channel.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'translating',
+            blockCount: 4,
+            wasTranslating: true,
+            activeTranslateService: '',
+            nextService: 'deepl',
+        }),
+        { action: 'retranslate', forceAll: true }
+    );
+
+    // Switching after a partial failure only retries failed/untranslated blocks.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'ready',
+            blockCount: 4,
+            allTranslated: false,
+            wasTranslating: false,
+            nextService: 'deepl',
+        }),
+        { action: 'retranslate', forceAll: false }
+    );
+
+    // Switching after all blocks succeeded re-translates all blocks.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'ready',
+            blockCount: 4,
+            allTranslated: true,
+            wasTranslating: false,
+            nextService: 'deepl',
+        }),
+        { action: 'retranslate', forceAll: true }
+    );
+
+    // Switching translate channel when there are no blocks (e.g. ocr_failed) does not clear status.
+    assert.deepEqual(
+        resolveChannelSwitchAction({
+            phase: 'ready',
+            blockCount: 0,
+            nextService: 'deepl',
+        }),
+        { action: 'none', forceAll: false }
+    );
 });

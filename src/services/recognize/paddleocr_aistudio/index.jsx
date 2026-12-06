@@ -15,11 +15,38 @@ import {
 const JOBS_POLL_TIMEOUT_MS = 90_000;
 const JOBS_POLL_DELAYS_MS = [500, 700, 1000, 1200, 1500];
 
-function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError() {
+    const error = new Error('OCR request aborted');
+    error.name = 'AbortError';
+    return error;
 }
 
-async function recognizeViaJobsV2(base64, apiUrl, authorization, config) {
+function sleep(ms, signal) {
+    if (signal?.aborted) {
+        return Promise.reject(createAbortError());
+    }
+    return new Promise((resolve, reject) => {
+        let onAbort;
+        const timer = setTimeout(() => {
+            if (signal && onAbort) {
+                signal.removeEventListener('abort', onAbort);
+            }
+            resolve();
+        }, ms);
+        if (signal) {
+            onAbort = () => {
+                clearTimeout(timer);
+                reject(createAbortError());
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
+async function recognizeViaJobsV2(base64, apiUrl, authorization, config, signal) {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
     const model = String(config.model || DEFAULT_JOBS_MODEL).trim() || DEFAULT_JOBS_MODEL;
     const optionalPayload = buildJobsOptionalPayload(model, config);
     const fileBytes = base64ToUint8Array(base64);
@@ -42,6 +69,10 @@ async function recognizeViaJobsV2(base64, apiUrl, authorization, config) {
         }),
     });
 
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+
     if (!submitRes.ok) {
         throw `Http Request Error\nHttp Status: ${submitRes.status}\n${JSON.stringify(submitRes.data)}`;
     }
@@ -61,9 +92,16 @@ async function recognizeViaJobsV2(base64, apiUrl, authorization, config) {
     let attempt = 0;
 
     while (Date.now() < deadline) {
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
         const delayMs = JOBS_POLL_DELAYS_MS[Math.min(attempt, JOBS_POLL_DELAYS_MS.length - 1)];
-        await sleep(delayMs);
+        await sleep(delayMs, signal);
         attempt += 1;
+
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
 
         const pollRes = await fetch(statusUrl, {
             method: 'GET',
@@ -72,6 +110,10 @@ async function recognizeViaJobsV2(base64, apiUrl, authorization, config) {
             },
             timeout: 30,
         });
+
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
 
         if (!pollRes.ok) {
             throw `Http Request Error\nHttp Status: ${pollRes.status}\n${JSON.stringify(pollRes.data)}`;
@@ -112,12 +154,12 @@ async function recognizeViaJobsV2(base64, apiUrl, authorization, config) {
 }
 
 export async function recognize(base64, _language, options = {}) {
-    const { config = {} } = options;
+    const { config = {}, signal } = options;
     const apiUrl = normalizeApiUrl(config.apiUrl);
     const authorization = buildAuthHeader(config.token, apiUrl);
 
     if (isJobsEndpoint(apiUrl)) {
-        return recognizeViaJobsV2(base64, apiUrl, authorization, config);
+        return recognizeViaJobsV2(base64, apiUrl, authorization, config, signal);
     }
 
     const headers = {

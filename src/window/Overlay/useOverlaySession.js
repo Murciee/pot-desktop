@@ -5,7 +5,13 @@ import { writeText } from '@tauri-apps/api/clipboard';
 import { info, error as logError } from 'tauri-plugin-log-api';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { pickNextChannel, resolveChannelDisplayName } from '../../utils/overlay_channel';
+import {
+    applyPendingStateOverrides,
+    pickNextChannel,
+    raceWithAbort,
+    resolveChannelDisplayName,
+    resolveChannelSwitchAction,
+} from '../../utils/overlay_channel';
 import {
     formatBatchPrompt,
     isBatchFriendlyService,
@@ -96,6 +102,13 @@ export function useOverlaySession({
     const runIdRef = useRef(0);
     const abortControllerRef = useRef(null);
     const busyRef = useRef(false);
+    const capturingRef = useRef(false);
+    const phaseRef = useRef('idle');
+    const activeTranslateServiceRef = useRef('');
+    const lastTranslatedServiceRef = useRef('');
+    const ocrSwitchTokenRef = useRef(0);
+    const channelSwitchTokenRef = useRef(0);
+    const pendingStateOverridesRef = useRef({});
     const tRef = useRef(t);
     const concurrencyRef = useRef(overlayConcurrency);
     const channelNamesRef = useRef(channelNames || {});
@@ -112,6 +125,19 @@ export function useOverlaySession({
     blocksRef.current = blocks;
     stateRef.current = state;
     statusRef.current = status;
+
+    const updatePhase = useCallback((nextPhase) => {
+        phaseRef.current = nextPhase;
+        setPhase(nextPhase);
+    }, []);
+
+    const abortActiveRun = useCallback(() => {
+        runIdRef.current += 1;
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        busyRef.current = false;
+        activeTranslateServiceRef.current = '';
+    }, []);
 
     useEffect(() => {
         return () => {
@@ -153,11 +179,12 @@ export function useOverlaySession({
     const loadLatestOverlayState = useCallback(async () => {
         try {
             const latest = await invoke('refresh_overlay_state');
+            const merged = applyPendingStateOverrides(latest, pendingStateOverridesRef.current);
             if (!disposedRef.current) {
-                setState(latest);
+                setState(merged);
             }
-            stateRef.current = latest;
-            return latest;
+            stateRef.current = merged;
+            return merged;
         } catch (e) {
             logError(`[overlay] refresh state failed: ${e?.toString?.() ?? String(e)}`);
             return stateRef.current;
@@ -388,8 +415,8 @@ export function useOverlaySession({
     );
 
     const runOverlay = useCallback(
-        async (overlayState) => {
-            if (busyRef.current) {
+        async (overlayState, options = {}) => {
+            if (busyRef.current && !options.interrupt) {
                 return;
             }
             busyRef.current = true;
@@ -398,12 +425,15 @@ export function useOverlaySession({
             abortControllerRef.current?.abort();
             const controller = new AbortController();
             abortControllerRef.current = controller;
+            activeTranslateServiceRef.current = '';
+            lastTranslatedServiceRef.current = '';
             const isStale = () => disposedRef.current || runIdRef.current !== runId || controller.signal.aborted;
 
             const tr = tRef.current;
             setStatus(null);
             setBlocks([]);
-            setPhase('recognizing');
+            blocksRef.current = [];
+            updatePhase('recognizing');
 
             try {
                 const padLeft = overlayState.paddingLeft ?? Math.round(8 * (overlayState.dpr || 1));
@@ -426,7 +456,9 @@ export function useOverlaySession({
                 let plainText = '';
                 let hasBoxes = false;
                 try {
-                    const recognized = await recognizeOverlay(overlayState.ocrService, overlayState.ocrLang);
+                    const recognized = await recognizeOverlay(overlayState.ocrService, overlayState.ocrLang, {
+                        signal: controller.signal,
+                    });
                     if (isStale()) {
                         return;
                     }
@@ -437,7 +469,7 @@ export function useOverlaySession({
                         plainText = String(recognized.text ?? '').trim();
                     }
                 } catch (e) {
-                    if (isStale()) {
+                    if (isStale() || e?.name === 'AbortError') {
                         return;
                     }
                     const rawDetail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
@@ -448,8 +480,11 @@ export function useOverlaySession({
                         ocrKey;
                     const detail = `${tr('overlay.ocr_service')}: ${ocrLabel}\n${rawDetail}`;
                     logError(`[overlay] OCR failed (${ocrLabel}): ${rawDetail}`);
-                    setPhase('ready');
+                    updatePhase('ready');
                     await safeShow();
+                    if (isStale()) {
+                        return;
+                    }
                     setStatus({
                         kind: 'ocr_failed',
                         message: tr('overlay.ocr_failed') ?? '',
@@ -463,8 +498,11 @@ export function useOverlaySession({
                     if (isStale()) {
                         return;
                     }
-                    setPhase('ready');
+                    updatePhase('ready');
                     await safeShow();
+                    if (isStale()) {
+                        return;
+                    }
                     setStatus({ kind: 'no_text', message: tr('overlay.no_text') });
                     setLocked(false);
                     return;
@@ -474,16 +512,30 @@ export function useOverlaySession({
                 if (!hasBoxes) {
                     let analysis = null;
                     if (analysisPromise) {
-                        analysis = await analysisPromise;
+                        try {
+                            analysis = await raceWithAbort(analysisPromise, controller.signal, 'OCR request aborted');
+                        } catch (e) {
+                            if (isStale() || e?.name === 'AbortError') {
+                                return;
+                            }
+                            logError(`[overlay] analyze image failed: ${e?.toString?.() ?? String(e)}`);
+                        }
                     } else {
                         try {
-                            analysis = await invoke('analyze_overlay_image', {
-                                paddingLeft: padLeft,
-                                paddingTop: padTop,
-                                width: overlayState.width,
-                                height: overlayState.height,
-                            });
+                            analysis = await raceWithAbort(
+                                invoke('analyze_overlay_image', {
+                                    paddingLeft: padLeft,
+                                    paddingTop: padTop,
+                                    width: overlayState.width,
+                                    height: overlayState.height,
+                                }),
+                                controller.signal,
+                                'OCR request aborted'
+                            );
                         } catch (e) {
+                            if (isStale() || e?.name === 'AbortError') {
+                                return;
+                            }
                             logError(`[overlay] analyze image failed: ${e?.toString?.() ?? String(e)}`);
                         }
                     }
@@ -525,8 +577,11 @@ export function useOverlaySession({
                         if (isStale()) {
                             return;
                         }
-                        setPhase('ready');
+                        updatePhase('ready');
                         await safeShow();
+                        if (isStale()) {
+                            return;
+                        }
                         setStatus({ kind: 'no_text', message: tr('overlay.no_text') });
                         setLocked(false);
                         return;
@@ -549,10 +604,21 @@ export function useOverlaySession({
                     return;
                 }
                 setBlocks(normalized);
-                setPhase('translating');
+                blocksRef.current = normalized;
+                updatePhase('translating');
                 await safeShow();
+                if (isStale()) {
+                    return;
+                }
 
-                if (!overlayState.service) {
+                // Re-read the latest translate channel in case the user switched
+                // translation services while OCR was running.
+                const latestState = stateRef.current || overlayState;
+                const translateService = latestState.service;
+                const translateModel = latestState.model;
+                const translateTargetLang = latestState.targetLang || overlayState.targetLang;
+
+                if (!translateService) {
                     setBlocks(
                         normalized.map((block) => ({
                             ...block,
@@ -562,15 +628,17 @@ export function useOverlaySession({
                     );
                     setStatus({ kind: 'no_service', message: tr('overlay.no_service') });
                     setLocked(false);
-                    setPhase('ready');
+                    updatePhase('ready');
                     return;
                 }
 
+                activeTranslateServiceRef.current = translateService;
+                lastTranslatedServiceRef.current = translateService;
                 const result = await translateBlocks(
                     normalized,
-                    overlayState.service,
-                    overlayState.model,
-                    overlayState.targetLang,
+                    translateService,
+                    translateModel,
+                    translateTargetLang,
                     normalized.length,
                     runId,
                     controller.signal
@@ -578,28 +646,30 @@ export function useOverlaySession({
                 if (isStale()) {
                     return;
                 }
-                applyTranslationStatus(result, normalized.length, overlayState.service);
-                setPhase('ready');
+                applyTranslationStatus(result, normalized.length, translateService);
+                updatePhase('ready');
             } catch (e) {
-                logError(`[overlay] run failed: ${e?.toString?.() ?? String(e)}`);
-                if (!isStale()) {
-                    const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
-                    setStatus({ kind: 'fatal', message: detail, detail });
-                    setPhase('ready');
-                    await safeShow();
+                if (isStale() || e?.name === 'AbortError') {
+                    return;
                 }
+                logError(`[overlay] run failed: ${e?.toString?.() ?? String(e)}`);
+                const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
+                setStatus({ kind: 'fatal', message: detail, detail });
+                updatePhase('ready');
+                await safeShow();
             } finally {
                 if (runIdRef.current === runId) {
                     busyRef.current = false;
+                    activeTranslateServiceRef.current = '';
                 }
             }
         },
-        [applyTranslationStatus, safeShow, setLocked, translateBlocks]
+        [applyTranslationStatus, safeShow, setLocked, translateBlocks, updatePhase]
     );
 
     const retryFailed = useCallback(
         async (serviceOverride, options = {}) => {
-            if (busyRef.current) {
+            if (busyRef.current && !options.interrupt) {
                 return;
             }
             const forceAll = Boolean(options.forceAll);
@@ -609,6 +679,7 @@ export function useOverlaySession({
             abortControllerRef.current?.abort();
             const controller = new AbortController();
             abortControllerRef.current = controller;
+            activeTranslateServiceRef.current = '';
             const isStale = () => disposedRef.current || runIdRef.current !== runId || controller.signal.aborted;
 
             try {
@@ -630,17 +701,21 @@ export function useOverlaySession({
                     : blocksRef.current.filter((block) => block.error || !block.translated);
                 if (targets.length === 0) {
                     setStatus(null);
+                    updatePhase('ready');
                     return;
                 }
                 const service = serviceOverride || currentState.service;
                 if (!service) {
                     setStatus({ kind: 'no_service', message: tr('overlay.no_service') });
                     setLocked(false);
+                    updatePhase('ready');
                     return;
                 }
                 const model = serviceOverride ? '' : currentState.model;
                 setStatus(null);
-                setPhase('translating');
+                activeTranslateServiceRef.current = service;
+                lastTranslatedServiceRef.current = service;
+                updatePhase('translating');
                 const result = await translateBlocks(
                     targets,
                     service,
@@ -655,22 +730,24 @@ export function useOverlaySession({
                     return;
                 }
                 applyTranslationStatus(result, blocksRef.current.length, service);
-                setPhase('ready');
+                updatePhase('ready');
             } catch (e) {
-                logError(`[overlay] retry failed: ${e?.toString?.() ?? String(e)}`);
-                if (!isStale()) {
-                    const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
-                    setStatus({ kind: 'fatal', message: detail, detail });
-                    setPhase('ready');
-                    await safeShow();
+                if (isStale() || e?.name === 'AbortError') {
+                    return;
                 }
+                logError(`[overlay] retry failed: ${e?.toString?.() ?? String(e)}`);
+                const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
+                setStatus({ kind: 'fatal', message: detail, detail });
+                updatePhase('ready');
+                await safeShow();
             } finally {
                 if (runIdRef.current === runId) {
                     busyRef.current = false;
+                    activeTranslateServiceRef.current = '';
                 }
             }
         },
-        [applyTranslationStatus, loadLatestOverlayState, safeShow, setLocked, translateBlocks]
+        [applyTranslationStatus, loadLatestOverlayState, safeShow, setLocked, translateBlocks, updatePhase]
     );
 
     const retryBlock = useCallback(
@@ -685,14 +762,20 @@ export function useOverlaySession({
             }
             const tr = tRef.current;
             const runId = runIdRef.current;
-            const signal = abortControllerRef.current?.signal ?? new AbortController().signal;
+            let controller = abortControllerRef.current;
+            if (!controller || controller.signal.aborted) {
+                controller = new AbortController();
+                abortControllerRef.current = controller;
+            }
+            const signal = controller.signal;
 
             setBlocks((prev) =>
                 prev.map((item) =>
                     item.id === blockId ? { ...item, translated: '', error: false, errorMessage: undefined } : item
                 )
             );
-            setPhase('translating');
+            activeTranslateServiceRef.current = currentState.service;
+            updatePhase('translating');
 
             try {
                 const translated = await translateSingleBlock(
@@ -733,11 +816,12 @@ export function useOverlaySession({
                 );
             } finally {
                 if (!disposedRef.current && runIdRef.current === runId) {
-                    setPhase('ready');
+                    activeTranslateServiceRef.current = '';
+                    updatePhase('ready');
                 }
             }
         },
-        [applyTranslationStatus, translateSingleBlock]
+        [applyTranslationStatus, translateSingleBlock, updatePhase]
     );
 
     const retryOcr = useCallback(async () => {
@@ -765,11 +849,17 @@ export function useOverlaySession({
     }, [loadLatestOverlayState, retryFailed, setLocked]);
 
     const switchChannel = useCallback(async (targetKey) => {
-        if (busyRef.current) {
+        if (capturingRef.current) {
             return;
         }
         const tr = tRef.current;
+        const switchToken = (channelSwitchTokenRef.current += 1);
+        const isSuperseded = () => disposedRef.current || channelSwitchTokenRef.current !== switchToken;
+
         const latest = await loadLatestOverlayState();
+        if (isSuperseded()) {
+            return;
+        }
         const currentState = latest || stateRef.current;
         const allList = Array.isArray(translateServiceList) ? translateServiceList.filter(Boolean) : [];
         // Only switched-on channels take part in the overlay channel cycle; the
@@ -780,6 +870,9 @@ export function useOverlaySession({
         if (typeof loadChannelSnapshot === 'function') {
             try {
                 const snapshot = await loadChannelSnapshot();
+                if (isSuperseded()) {
+                    return;
+                }
                 if (Array.isArray(snapshot?.channels)) {
                     list = snapshot.channels;
                 }
@@ -805,6 +898,24 @@ export function useOverlaySession({
             showNotice(tr('overlay.no_other_channel'));
             return;
         }
+
+        const startedDuringOcr = phaseRef.current === 'recognizing' && blocksRef.current.length === 0;
+        const wasTranslating = phaseRef.current === 'translating';
+        if (wasTranslating) {
+            abortActiveRun();
+            setStatus(null);
+        }
+
+        pendingStateOverridesRef.current = {
+            ...pendingStateOverridesRef.current,
+            translate: { service: next, model: '', token: switchToken },
+        };
+        const nextState = { ...(stateRef.current || currentState), service: next, model: '' };
+        setState(nextState);
+        stateRef.current = nextState;
+        const nextLabel = names[next] || resolveChannelDisplayName(next, null, { t: tr });
+        showNotice(tr('overlay.switching_channel', { channel: nextLabel }));
+
         try {
             await setConfigValues({
                 overlay_service_instance: next,
@@ -814,16 +925,32 @@ export function useOverlaySession({
             void emit('overlay_model_changed', '');
         } catch (e) {
             logError(`[overlay] save channel failed: ${e?.toString?.() ?? String(e)}`);
+        } finally {
+            if (pendingStateOverridesRef.current.translate?.token === switchToken) {
+                delete pendingStateOverridesRef.current.translate;
+            }
         }
-        const nextState = { ...currentState, service: next, model: '' };
-        setState(nextState);
-        stateRef.current = nextState;
-        const nextLabel = names[next] || resolveChannelDisplayName(next, null, { t: tr });
-        showNotice(tr('overlay.switching_channel', { channel: nextLabel }));
+        if (isSuperseded()) {
+            return;
+        }
+
         const allTranslated =
             blocksRef.current.length > 0 && blocksRef.current.every((b) => !b.error && b.translated);
-        await retryFailed(next, { forceAll: allTranslated });
+        const decision = resolveChannelSwitchAction({
+            phase: phaseRef.current,
+            blockCount: blocksRef.current.length,
+            allTranslated,
+            startedDuringOcr,
+            wasTranslating,
+            activeTranslateService: activeTranslateServiceRef.current,
+            lastTranslatedService: lastTranslatedServiceRef.current,
+            nextService: next,
+        });
+        if (decision.action === 'retranslate') {
+            await retryFailed(next, { forceAll: decision.forceAll, interrupt: true });
+        }
     }, [
+        abortActiveRun,
         enabledChannels,
         loadChannelSnapshot,
         loadLatestOverlayState,
@@ -834,11 +961,17 @@ export function useOverlaySession({
     ]);
 
     const switchOcrService = useCallback(async (targetKey) => {
-        if (busyRef.current) {
+        if (capturingRef.current) {
             return;
         }
         const tr = tRef.current;
+        const switchToken = (ocrSwitchTokenRef.current += 1);
+        const isSuperseded = () => disposedRef.current || ocrSwitchTokenRef.current !== switchToken;
+
         const latest = await loadLatestOverlayState();
+        if (isSuperseded()) {
+            return;
+        }
         const currentState = latest || stateRef.current;
         const fallbackList = Array.isArray(recognizeServiceList) ? recognizeServiceList.filter(Boolean) : [];
         let list = Array.isArray(ocrServices) ? ocrServices.filter(Boolean) : fallbackList;
@@ -846,6 +979,9 @@ export function useOverlaySession({
         if (typeof loadChannelSnapshot === 'function') {
             try {
                 const snapshot = await loadChannelSnapshot();
+                if (isSuperseded()) {
+                    return;
+                }
                 if (Array.isArray(snapshot?.ocrServices)) {
                     list = snapshot.ocrServices;
                 }
@@ -870,33 +1006,56 @@ export function useOverlaySession({
             showNotice(tr('overlay.no_other_ocr_service'));
             return;
         }
+
+        // Cancel any stuck or in-flight OCR / translation immediately before saving.
+        abortActiveRun();
+        pendingStateOverridesRef.current = {
+            ...pendingStateOverridesRef.current,
+            ocrService: { value: next, token: switchToken },
+        };
+        const nextState = { ...(stateRef.current || currentState), ocrService: next };
+        setState(nextState);
+        stateRef.current = nextState;
+        setStatus(null);
+        setBlocks([]);
+        blocksRef.current = [];
+        lastTranslatedServiceRef.current = '';
+        updatePhase('recognizing');
+        const nextLabel =
+            names[next] || resolveChannelDisplayName(next, null, { t: tr, serviceType: 'recognize' });
+        showNotice(tr('overlay.switching_ocr_service', { service: nextLabel }));
+
         try {
             await setConfigValue('overlay_ocr_service', next);
             void emit('overlay_ocr_service_changed', next);
         } catch (e) {
             logError(`[overlay] save OCR service failed: ${e?.toString?.() ?? String(e)}`);
+        } finally {
+            if (pendingStateOverridesRef.current.ocrService?.token === switchToken) {
+                delete pendingStateOverridesRef.current.ocrService;
+            }
         }
-        const nextState = { ...currentState, ocrService: next };
-        setState(nextState);
-        stateRef.current = nextState;
-        const nextLabel =
-            names[next] || resolveChannelDisplayName(next, null, { t: tr, serviceType: 'recognize' });
-        showNotice(tr('overlay.switching_ocr_service', { service: nextLabel }));
-        await runOverlay(nextState);
+        if (isSuperseded()) {
+            return;
+        }
+        await runOverlay(stateRef.current || nextState, { interrupt: true });
     }, [
+        abortActiveRun,
         loadChannelSnapshot,
         loadLatestOverlayState,
         ocrServices,
         recognizeServiceList,
         runOverlay,
         showNotice,
+        updatePhase,
     ]);
 
     const refresh = useCallback(async () => {
-        if (busyRef.current) {
-            showNotice(tRef.current('overlay.translating'));
+        if (capturingRef.current) {
             return;
         }
+        capturingRef.current = true;
+        abortActiveRun();
         setRefreshing(true);
         setStatus(null);
         try {
@@ -938,9 +1097,12 @@ export function useOverlaySession({
             setState(refreshedState);
             stateRef.current = refreshedState;
             setBlocks([]);
-            setPhase('recognizing');
+            blocksRef.current = [];
+            lastTranslatedServiceRef.current = '';
+            updatePhase('recognizing');
             await safeShow();
-            await runOverlay(refreshedState);
+            capturingRef.current = false;
+            await runOverlay(refreshedState, { interrupt: true });
         } catch (e) {
             if (!disposedRef.current) {
                 const detail = cleanErrorMessage(e?.toString?.() ?? String(e), 1200);
@@ -949,9 +1111,11 @@ export function useOverlaySession({
                     message: (tRef.current('overlay.refresh_failed') ?? '') + cleanErrorMessage(detail),
                     detail,
                 });
+                updatePhase('ready');
                 await safeShow();
             }
         } finally {
+            capturingRef.current = false;
             if (!disposedRef.current) {
                 setRefreshing(false);
             }
@@ -959,7 +1123,7 @@ export function useOverlaySession({
                 logError(`[overlay] clear busy failed: ${e?.toString?.() ?? String(e)}`);
             });
         }
-    }, [loadLatestOverlayState, runOverlay, safeShow, showNotice]);
+    }, [abortActiveRun, loadLatestOverlayState, runOverlay, safeShow, updatePhase]);
 
     const copyText = useCallback(
         async (kind) => {
@@ -1026,7 +1190,7 @@ export function useOverlaySession({
             }
             setState(overlayState);
             stateRef.current = overlayState;
-            setPhase('recognizing');
+            updatePhase('recognizing');
             await safeShow();
             await runOverlay(overlayState);
         } catch (e) {
@@ -1041,7 +1205,7 @@ export function useOverlaySession({
                 setLocked(false);
             }
         }
-    }, [runOverlay, safeShow, setLocked]);
+    }, [runOverlay, safeShow, setLocked, updatePhase]);
 
     return {
         state,

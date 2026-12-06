@@ -257,6 +257,119 @@ test('orderOcrLines keeps split vertical columns top-to-bottom and separates upp
     assert.deepEqual(orderOcrLines(polyTexts, null, polys), ['右文', '左文']);
 });
 
+test('orderOcrLines transposes tightly-packed vertical Japanese grids mis-grouped horizontally by PP-OCRv5', () => {
+    const texts = ['バ戻帰トせ', 'レっつキ', 'ちてたは先', 'やきばさ生', 'いたかっ：', 'まらりき', 'です°'];
+    const boxes = [
+        [8, 5, 208, 51],
+        [8, 44, 169, 90],
+        [8, 82, 209, 131],
+        [13, 124, 208, 167],
+        [8, 162, 203, 205],
+        [10, 204, 167, 244],
+        [83, 240, 133, 342],
+    ];
+    assert.deepEqual(orderOcrLines(texts, boxes), [
+        'せ先生：',
+        'トキはさっき',
+        '帰つたばかりです°',
+        '戻ってきたら',
+        'バレちやいま',
+    ]);
+
+    // Also works when intermediate rows were missed and the vertical tail sits lower down
+    const gappedTexts = ['バ戻帰トせ', 'レっっキ', 'ちてたは先', 'やきばさ生', 'です。'];
+    const gappedBoxes = [
+        [8, 5, 208, 51],
+        [8, 44, 169, 90],
+        [8, 82, 209, 131],
+        [13, 124, 208, 167],
+        [83, 240, 133, 342],
+    ];
+    assert.deepEqual(orderOcrLines(gappedTexts, gappedBoxes), [
+        'せ先生',
+        'トキはさ',
+        '帰ったばです。',
+        '戻ってき',
+        'バレちや',
+    ]);
+
+    // Also works without any vertical tail box
+    const noTailTexts = ['バ戻帰トせ', 'レっつキ', 'ちてたは先', 'やきばさ生', 'いたかっ…', 'まらりき'];
+    const noTailBoxes = boxes.slice(0, 6);
+    assert.deepEqual(orderOcrLines(noTailTexts, noTailBoxes), [
+        'せ先生…',
+        'トキはさっき',
+        '帰つたばかり',
+        '戻ってきたら',
+        'バレちやいま',
+    ]);
+
+    // Also merges a side-adjacent vertical column alongside the horizontal grid
+    const sideTexts = ['戻帰トせ', 'っつキ', 'てたは先', 'きばさ生', 'バレちゃいます'];
+    const sideBoxes = [
+        [48, 5, 208, 51],
+        [48, 44, 169, 90],
+        [48, 82, 209, 131],
+        [52, 124, 208, 167],
+        [8, 5, 46, 240],
+    ];
+    assert.deepEqual(orderOcrLines(sideTexts, sideBoxes), [
+        'せ先生',
+        'トキはさ',
+        '帰つたば',
+        '戻ってき',
+        'バレちゃいます',
+    ]);
+});
+
+test('orderOcrLines does not transpose genuine tight horizontal Japanese or Chinese paragraphs', () => {
+    const horizJaTexts = ['先生、今す', 'ぐトキが帰', 'ってきたば', 'かりなので', 'バレます。'];
+    const horizJaBoxes = [
+        [10, 10, 210, 50],
+        [10, 52, 210, 92],
+        [10, 94, 210, 134],
+        [10, 136, 210, 176],
+        [10, 178, 210, 218],
+    ];
+    assert.deepEqual(orderOcrLines(horizJaTexts, horizJaBoxes), horizJaTexts);
+
+    const horizZhTexts = ['今天天气真', '好我们一起', '去公园散步', '吧非常开心'];
+    const horizZhBoxes = [
+        [10, 10, 210, 50],
+        [10, 52, 210, 92],
+        [10, 94, 210, 134],
+        [10, 136, 210, 176],
+    ];
+    assert.deepEqual(orderOcrLines(horizZhTexts, horizZhBoxes), horizZhTexts);
+});
+
+test('extractRecognizeText prefers single-newline vertical_text blocks from PaddleOCR-VL-1.5', () => {
+    const vlVerticalResponse = {
+        errorCode: 0,
+        result: {
+            layoutParsingResults: [
+                {
+                    markdown: {
+                        text: 'せ、先生…\n\nトキはさっき\n\n帰ったばかりです。',
+                    },
+                    prunedResult: {
+                        parsing_res_list: [
+                            {
+                                block_label: 'vertical_text',
+                                block_content: 'せ、先生…\nトキはさっき\n帰ったばかりです。',
+                            },
+                        ],
+                    },
+                },
+            ],
+        },
+    };
+    assert.equal(
+        extractRecognizeText(vlVerticalResponse),
+        'せ、先生…\nトキはさっき\n帰ったばかりです。'
+    );
+});
+
 test('extractRecognizeText handles empty valid results and surfaces API errors', () => {
     assert.equal(
         extractRecognizeText({

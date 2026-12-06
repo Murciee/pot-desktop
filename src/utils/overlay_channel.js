@@ -129,3 +129,87 @@ export function computePickerWindowLayout({
         maxMenuHeight: Math.min(menuHeight, Math.floor(availableMenuHeight)),
     };
 }
+
+export function createAbortError(message = 'Request aborted') {
+    const error = new Error(message);
+    error.name = 'AbortError';
+    return error;
+}
+
+export async function raceWithAbort(promiseOrFn, signal, message = 'Request aborted') {
+    if (signal?.aborted) {
+        throw createAbortError(message);
+    }
+    const taskPromise = Promise.resolve().then(() =>
+        typeof promiseOrFn === 'function' ? promiseOrFn() : promiseOrFn
+    );
+    if (!signal) {
+        return taskPromise;
+    }
+    let onAbort;
+    const abortPromise = new Promise((_, reject) => {
+        onAbort = () => reject(createAbortError(message));
+        if (signal.aborted) {
+            onAbort();
+        } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+    // Avoid unhandled rejections if an aborted background request later fails.
+    taskPromise.catch(() => {});
+    try {
+        return await Promise.race([taskPromise, abortPromise]);
+    } finally {
+        if (onAbort) {
+            signal.removeEventListener('abort', onAbort);
+        }
+    }
+}
+
+export function applyPendingStateOverrides(state, overrides) {
+    if (!state || typeof state !== 'object' || !overrides || typeof overrides !== 'object') {
+        return state;
+    }
+    let next = state;
+    if (overrides.ocrService && typeof overrides.ocrService.value === 'string') {
+        next = { ...next, ocrService: overrides.ocrService.value };
+    }
+    if (overrides.translate && typeof overrides.translate.service === 'string') {
+        next = {
+            ...next,
+            service: overrides.translate.service,
+            model: overrides.translate.model ?? '',
+        };
+    }
+    return next;
+}
+
+export function resolveChannelSwitchAction({
+    phase,
+    blockCount = 0,
+    allTranslated = false,
+    startedDuringOcr = false,
+    wasTranslating = false,
+    activeTranslateService = '',
+    lastTranslatedService = '',
+    nextService = '',
+}) {
+    const hasBlocks = Number(blockCount) > 0;
+    if (phase === 'recognizing' && !hasBlocks) {
+        return { action: 'defer_to_ocr', forceAll: false };
+    }
+    if (!hasBlocks) {
+        return { action: 'none', forceAll: false };
+    }
+    if (
+        nextService &&
+        ((phase === 'translating' && activeTranslateService === nextService) ||
+            (startedDuringOcr && lastTranslatedService === nextService))
+    ) {
+        return { action: 'none', forceAll: false };
+    }
+    return {
+        action: 'retranslate',
+        forceAll: Boolean(allTranslated || wasTranslating || startedDuringOcr),
+    };
+}

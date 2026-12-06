@@ -587,11 +587,19 @@ export default function Overlay() {
     const compactSelection = contentHeight < 48 || contentWidth < 144;
     const compactToolbar = contentWidth < 214 || contentHeight < TOOLBAR_HEIGHT;
 
-    const hasMultipleChannels = Array.isArray(enabledChannels) && enabledChannels.filter(Boolean).length > 1;
+    const enabledChannelList = Array.isArray(enabledChannels) ? enabledChannels.filter(Boolean) : [];
+    const hasMultipleChannels =
+        enabledChannelList.length > 1 ||
+        (enabledChannelList.length === 1 && Boolean(state?.service) && enabledChannelList[0] !== state.service);
     const currentChannelName = state?.service
         ? channelNames[state.service] || resolveChannelDisplayName(state.service, null, { t })
         : '';
-    const hasMultipleOcrServices = Array.isArray(ocrServices) && ocrServices.filter(Boolean).length > 1;
+    const enabledOcrServiceList = Array.isArray(ocrServices) ? ocrServices.filter(Boolean) : [];
+    const hasMultipleOcrServices =
+        enabledOcrServiceList.length > 1 ||
+        (enabledOcrServiceList.length === 1 &&
+            Boolean(state?.ocrService) &&
+            enabledOcrServiceList[0] !== state.ocrService);
     const currentOcrServiceName = state?.ocrService
         ? ocrServiceNames[state.ocrService] ||
           resolveChannelDisplayName(state.ocrService, null, { t, serviceType: 'recognize' })
